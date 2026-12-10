@@ -47,6 +47,9 @@ PERMISSION_CATALOG: list[dict] = [
             {"key": "royale.view", "label": "Королевская битва: матчи, статистика игроков, выгрузка таблицей"},
             {"key": "royale.control", "label": "Королевская битва: пульт — старт, пауза, фазы, вайтлист, команды игроков, мут и кик", "sensitive": True},
             {"key": "royale.manage", "label": "Королевская битва: удалять тестовые матчи, менять размер команд и карту", "sensitive": True},
+            {"key": "build.view", "label": "Турнир стройки: участники, итоги, оценки, выгрузка"},
+            {"key": "build.control", "label": "Турнир стройки: пульт — старт, тема, время, фазы, режим", "sensitive": True},
+            {"key": "build.manage", "label": "Турнир стройки: участники (регистрация), призы, удаление турниров", "sensitive": True},
             {"key": "integration.view", "label": "Интеграция: инструкции, плагины, чек-лист подключения"},
             {"key": "integration.config", "label": "Интеграция: скачивать готовые конфиги с секретом сервера (после пароля)", "sensitive": True},
         ],
@@ -176,7 +179,7 @@ SERVER_SCOPED_PREFIXES: tuple[str, ...] = (
     "monitoring.", "mods.", "players.online.", "market.", "nations.", "anticheat.",
     "salary.", "backups.", "punishments.", "battlepass.", "upgrader.",
     "trader.", "news.", "files.", "plugins.", "donate.", "audit.", "feedback.", "mod_suggestions.",
-    "badges.", "game.", "items.", "integration.", "retention.", "royale.",
+    "badges.", "game.", "items.", "integration.", "retention.", "royale.", "build.",
 )
 # Per-server keys outside those prefixes. Crash reports carry the server picked in the
 # launcher; the crash *rules* stay platform-wide, their buttons touch players' files.

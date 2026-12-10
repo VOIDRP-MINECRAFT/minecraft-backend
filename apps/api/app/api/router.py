@@ -41,6 +41,11 @@ from apps.api.app.api.routes.royale import (
     plugin_router as royale_plugin_router,
     public_router as royale_public_router,
 )
+from apps.api.app.api.routes.build_contest import (
+    admin_router as build_admin_router,
+    plugin_router as build_plugin_router,
+    public_router as build_public_router,
+)
 from apps.api.app.api.routes.admin_audit import router as admin_audit_router
 from apps.api.app.api.routes.admin_roles import router as admin_roles_router
 from apps.api.app.api.routes.security import router as security_router
@@ -233,6 +238,9 @@ api_router.include_router(salary_plugin_router)
 api_router.include_router(royale_admin_router)
 api_router.include_router(royale_plugin_router)
 api_router.include_router(royale_public_router)
+api_router.include_router(build_admin_router)
+api_router.include_router(build_plugin_router)
+api_router.include_router(build_public_router)
 api_router.include_router(admin_audit_router)
 api_router.include_router(admin_roles_router)
 api_router.include_router(security_router)

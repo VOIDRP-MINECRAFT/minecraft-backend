@@ -168,3 +168,4 @@ from apps.api.app.models.trader import (
     TraderVisit,
 )
 from apps.api.app.models.royale import RoyaleMatch
+from apps.api.app.models.build_contest import BuildContest, BuildParticipant, BuildRegistration
