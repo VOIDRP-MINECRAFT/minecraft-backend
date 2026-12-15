@@ -229,9 +229,9 @@ def get_recent_users(
 
 @router.get("/metrika", dependencies=[Depends(require_permission("metrika.view"))])
 async def get_metrika_stats() -> dict:
-    settings = get_settings()
-    token = settings.yandex_metrika_token
-    counter_id = settings.yandex_metrika_counter_id
+    from apps.api.app.services import metrika as metrika_svc
+
+    token, _, _, _, counter_id = metrika_svc.get_credentials()
 
     if not token or not counter_id:
         raise HTTPException(status_code=503, detail="Yandex Metrika not configured")
@@ -241,15 +241,13 @@ async def get_metrika_stats() -> dict:
     date1 = (now - timedelta(days=30)).strftime("%Y-%m-%d")
 
     async with httpx.AsyncClient(timeout=10) as client:
-        resp = await client.get(
-            "https://api-metrika.yandex.net/stat/v1/data",
-            params={
-                "ids": counter_id,
+        resp = await metrika_svc.metrika_get(
+            client,
+            {
                 "metrics": "ym:s:visits,ym:s:users,ym:s:pageviews,ym:s:bounceRate",
                 "date1": date1,
                 "date2": date2,
             },
-            headers={"Authorization": f"OAuth {token}"},
         )
 
     if resp.status_code != 200:

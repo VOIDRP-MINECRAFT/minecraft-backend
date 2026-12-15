@@ -131,6 +131,9 @@ class Settings(BaseSettings):
     redis_default_ttl_seconds: int = 30
 
     yandex_metrika_token: str = ""
+    yandex_metrika_refresh_token: str = ""
+    yandex_metrika_client_id: str = ""
+    yandex_metrika_client_secret: str = ""
     yandex_metrika_counter_id: str = ""
 
     # Prometheus exposition endpoint (GET {api_v1_prefix}/monitoring/prometheus).

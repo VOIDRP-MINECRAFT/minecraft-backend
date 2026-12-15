@@ -6,8 +6,8 @@ from datetime import UTC, datetime, timedelta
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from apps.api.app.config import get_settings
 from apps.api.app.dependencies.admin import require_permission
+from apps.api.app.services import metrika as metrika_svc
 
 router = APIRouter(
     prefix="/admin/metrika",
@@ -40,12 +40,8 @@ def _dates(days: int) -> tuple[str, str]:
     return (now - timedelta(days=days)).strftime("%Y-%m-%d"), now.strftime("%Y-%m-%d")
 
 
-async def _fetch(client: httpx.AsyncClient, token: str, counter_id: str, params: dict) -> dict:
-    resp = await client.get(
-        "https://api-metrika.yandex.net/stat/v1/data",
-        params={"ids": counter_id, **params},
-        headers={"Authorization": f"OAuth {token}"},
-    )
+async def _fetch(client: httpx.AsyncClient, params: dict) -> dict:
+    resp = await metrika_svc.metrika_get(client, params)
     if resp.status_code != 200:
         return {}
     return resp.json()
@@ -53,9 +49,7 @@ async def _fetch(client: httpx.AsyncClient, token: str, counter_id: str, params:
 
 @router.get("/full")
 async def get_full_stats(days: int = Query(default=30, ge=7, le=365)) -> dict:
-    settings = get_settings()
-    token = settings.yandex_metrika_token
-    counter_id = settings.yandex_metrika_counter_id
+    token, _, _, _, counter_id = metrika_svc.get_credentials()
 
     if not token or not counter_id:
         raise HTTPException(status_code=503, detail="Yandex Metrika not configured")
@@ -64,27 +58,27 @@ async def get_full_stats(days: int = Query(default=30, ge=7, le=365)) -> dict:
     base = {"date1": date1, "date2": date2}
 
     async with httpx.AsyncClient(timeout=15) as client:
-        by_day_task = _fetch(client, token, counter_id, {
+        by_day_task = _fetch(client, {
             **base,
             "metrics": "ym:s:visits,ym:s:users,ym:s:pageviews",
             "dimensions": "ym:s:date",
             "sort": "ym:s:date",
             "limit": 365,
         })
-        sources_task = _fetch(client, token, counter_id, {
+        sources_task = _fetch(client, {
             **base,
             "metrics": "ym:s:visits,ym:s:users",
             "dimensions": "ym:s:trafficSource",
             "sort": "-ym:s:visits",
         })
-        pages_task = _fetch(client, token, counter_id, {
+        pages_task = _fetch(client, {
             **base,
             "metrics": "ym:s:pageviews,ym:s:avgVisitDurationSeconds,ym:s:bounceRate",
             "dimensions": "ym:s:URLPath",
             "sort": "-ym:s:pageviews",
             "limit": 10,
         })
-        devices_task = _fetch(client, token, counter_id, {
+        devices_task = _fetch(client, {
             **base,
             "metrics": "ym:s:visits",
             "dimensions": "ym:s:deviceCategory",
