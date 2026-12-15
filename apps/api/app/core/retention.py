@@ -174,10 +174,20 @@ def on_login(session: Session, *, row: PlayerServerActivity, is_new: bool, now: 
     server = session.get(GameServer, row.server_id)
     if server is None:
         return
-    # What was owed (a vote, a friend's return while away) goes out now that the player is here.
+    # What was owed or pending (a vote, a friend's return while away) goes out right away now that the player is here.
+    nick_for_wake = session.scalar(select(PlayerAccount.minecraft_nickname).where(PlayerAccount.user_id == row.user_id))
+    wake_cond = (RetentionDelivery.user_id == row.user_id)
+    if nick_for_wake:
+        from sqlalchemy import or_
+        wake_cond = or_(wake_cond, func.lower(RetentionDelivery.nickname) == nick_for_wake.lower())
     for owed in session.scalars(select(RetentionDelivery).where(
-            RetentionDelivery.user_id == row.user_id, RetentionDelivery.server_id == server.id, RetentionDelivery.status == "owed")).all():
-        owed.status, owed.attempts, owed.deliver_after = "pending", 0, now + timedelta(seconds=40)
+            wake_cond,
+            RetentionDelivery.server_id == server.id,
+            RetentionDelivery.status.in_(("owed", "pending")),
+    )).all():
+        owed.status, owed.attempts, owed.deliver_after = "pending", 0, now + timedelta(seconds=5)
+        if owed.user_id is None:
+            owed.user_id = row.user_id
     cfg = settings(server)
     days_since_first = (today - _msk_day(row.first_seen_at)).days
     if not is_new and days_since_first >= 1:
