@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from typing import Annotated
+import re
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import select
@@ -15,6 +17,48 @@ from apps.api.app.models.game_server import GameServer
 from apps.api.app.models.user import User
 
 router = APIRouter(prefix="/votes", tags=["votes"])
+
+_TMON_HASH_RE = re.compile(r"^[A-Za-z0-9]{32}$")
+_PHP_HASH_RE = re.compile(r's:4:"hash";s:32:"([A-Za-z0-9]{32})"')
+_PHP_USER_RE = re.compile(r's:8:"username";s:\d+:"([^"]{1,32})"')
+
+
+@router.api_route("/tmonitoring", methods=["GET", "POST"], response_class=PlainTextResponse)
+async def vote_tmonitoring(
+    request: Request,
+    session: Annotated[Session, Depends(get_db_session)],
+) -> PlainTextResponse:
+    """Official TMonitoring.com API v2 callback: verifies hash via tmonitoring.com/api/check/."""
+    params: dict[str, str] = dict(request.query_params)
+    if request.method == "POST":
+        try:
+            form = await request.form()
+            params.update({k: str(v) for k, v in form.items()})
+        except Exception:  # noqa: BLE001
+            pass
+
+    vote_hash = (params.get("hash") or "").strip()
+    vote_id_raw = (params.get("id") or "").strip()
+    if not _TMON_HASH_RE.match(vote_hash) or not vote_id_raw.isdigit():
+        return PlainTextResponse("Invalid hash", status_code=403)
+
+    try:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            resp = await client.get(f"https://tmonitoring.com/api/check/{vote_hash}", params={"id": int(vote_id_raw)})
+            body = resp.text
+    except Exception:  # noqa: BLE001
+        return PlainTextResponse("Check failed", status_code=502)
+
+    m_hash = _PHP_HASH_RE.search(body)
+    m_user = _PHP_USER_RE.search(body)
+    if not m_hash or not m_user or m_hash.group(1) != vote_hash:
+        return PlainTextResponse("Invalid hash", status_code=403)
+
+    username = m_user.group(1).strip()
+    ip = request.client.host if request.client else None
+    from apps.worker.votifier_bridge import record_vote
+    record_vote("tmonitoring", username, ip)
+    return PlainTextResponse("OK")
 
 
 @router.get("/public")
