@@ -41,7 +41,23 @@ def _do_ping(host: str, port: int) -> GameServerStatus:
             version=st.version.name,
         )
     except Exception:
-        result = GameServerStatus(online=False)
+        try:
+            import socket
+
+            with socket.create_connection((host, port), timeout=2) as sock:
+                sock.settimeout(2)
+                banner = sock.recv(32)
+                if banner.startswith(b"VOTIFIER "):
+                    result = GameServerStatus(
+                        online=True,
+                        players_online=0,
+                        players_max=0,
+                        version="Votifier v1/v2",
+                    )
+                else:
+                    result = GameServerStatus(online=False)
+        except Exception:
+            result = GameServerStatus(online=False)
     _status_cache[f"{host}:{port}"] = (time.monotonic(), result)
     return result
 
