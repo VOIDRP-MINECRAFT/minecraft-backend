@@ -28,9 +28,10 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from apps.api.app.core import integration_notices as notices
-from apps.api.app.core import server_ops
+from apps.api.app.core import integration_reach, server_ops
 from apps.api.app.db import SessionLocal
 from apps.api.app.models.game_server import GameServer
+from apps.api.app.models.server_status_sample import ServerStatusSample
 from apps.api.app.models.user import User
 
 log = logging.getLogger("admin-alerts")
@@ -134,6 +135,39 @@ def _disks_info() -> list[dict]:
         except OSError:
             continue
     return out
+
+
+def record_status_samples(session: Session) -> None:
+    """Record 5-minute uptime & online snapshots for our own systemd-managed servers."""
+    now_dt = datetime.now(timezone.utc)
+    servers = session.scalars(select(GameServer).where(GameServer.systemd_unit.is_not(None))).all()
+    wrote = 0
+    for srv in servers:
+        last_at = session.scalar(
+            select(ServerStatusSample.at)
+            .where(ServerStatusSample.server_id == srv.id)
+            .order_by(ServerStatusSample.at.desc())
+            .limit(1)
+        )
+        if last_at is not None and (now_dt - last_at).total_seconds() < 240:
+            continue
+        ping = integration_reach.check(srv)
+        is_up = bool(ping.get("ok"))
+        # During planned maintenance, skip writing red 'down' samples so uptime isn't ruined
+        if srv.maintenance and not is_up:
+            continue
+        sample = ServerStatusSample(
+            server_id=srv.id,
+            at=now_dt,
+            up=is_up,
+            online=ping.get("players") if is_up else 0,
+            max_players=ping.get("max") or srv.max_players,
+        )
+        session.add(sample)
+        wrote += 1
+    if wrote:
+        session.commit()
+        log.info("Recorded %d server status sample(s)", wrote)
 
 
 def check_servers(session: Session, state: dict, chat_ids: list[int], first_run: bool) -> None:
@@ -356,6 +390,7 @@ def main() -> int:
         state = _load_state()
         first_run = not bool(state.get("initialized"))
 
+        record_status_samples(session)
         check_servers(session, state, chat_ids, first_run)
         check_host_resources(state, chat_ids)
         check_feedback(session, state, chat_ids, first_run)
