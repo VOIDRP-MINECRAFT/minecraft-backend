@@ -177,6 +177,27 @@ def restore_backup(
     return _restore_out(restore)
 
 
+@router.delete("/failed", dependencies=[Depends(require_permission("backups.delete"))])
+def delete_failed_backups(
+    session: Annotated[Session, Depends(get_db_session)],
+    server: Annotated[GameServer, Depends(resolve_server)],
+    actor: Annotated[User, Depends(get_current_staff_user)],
+) -> dict:
+    deleted = (
+        session.query(ServerBackup)
+        .filter(ServerBackup.server_id == server.id, ServerBackup.status.in_(("failed", "error")))
+        .delete(synchronize_session=False)
+    )
+    session.commit()
+    if deleted:
+        record_audit(
+            session, actor=actor, category="backups", action="delete_failed", target_type="server",
+            target_id=str(server.id), target_label=server.slug, server_id=server.id,
+            meta={"deleted": deleted},
+        )
+    return {"ok": True, "deleted": deleted}
+
+
 @router.delete("/{backup_id}", dependencies=[Depends(require_permission("backups.delete")), Depends(require_reauth)])
 def delete_backup(
     backup_id: UUID,

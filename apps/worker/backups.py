@@ -467,6 +467,19 @@ def schedule_due(session: Session) -> None:
         cfg = settings_of(session, server)
         if not cfg.get("enabled"):
             continue
+        # Cooldown: if a scheduled backup failed recently, don't hammer the server every minute.
+        recent_fail = (
+            session.query(ServerBackup)
+            .filter(
+                ServerBackup.server_id == server.id,
+                ServerBackup.kind == "scheduled",
+                ServerBackup.status == "failed",
+                ServerBackup.created_at >= now() - timedelta(hours=1),
+            )
+            .first()
+        )
+        if recent_fail is not None:
+            continue
         last = (
             session.query(ServerBackup)
             .filter(ServerBackup.server_id == server.id, ServerBackup.kind == "scheduled",
@@ -564,7 +577,7 @@ def main() -> int:
         apply_when_stopped(session)
         schedule_due(session)
         while run_once(session):
-            schedule_due(session)
+            pass
         prune(session)
     finally:
         session.close()
