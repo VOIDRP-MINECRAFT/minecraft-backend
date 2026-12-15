@@ -30,6 +30,10 @@ from apps.api.app.models.player_account import PlayerAccount
 from apps.api.app.models.retention import MonitoringVote, RetentionDelivery
 
 PRESETS = {
+    "hotmc": {"label": "HotMC — SHA1(nick + time + secret)", "algo": "sha1", "formula": "{nick}{time}{secret}", "nick_field": "nick", "time_field": "time", "sign_field": "sign", "ok_text": "ok"},
+    "tmonitoring": {"label": "TMonitoring — MD5(username + time + secret)", "algo": "md5", "formula": "{nick}{time}{secret}", "nick_field": "username", "time_field": "time", "sign_field": "hash", "ok_text": "ok"},
+    "monitoringminecraft": {"label": "MonitoringMinecraft — SHA1(username + timestamp + secret)", "algo": "sha1", "formula": "{nick}{time}{secret}", "nick_field": "username", "time_field": "timestamp", "sign_field": "signature", "ok_text": "ok"},
+    "mcrate": {"label": "MCRate — MD5(MD5(nick + secret)) / MD5(nick + secret)", "algo": "md5", "formula": "{nick}{secret}", "nick_field": "nick", "time_field": "", "sign_field": "hash", "ok_text": "ok"},
     "sha1_nick_time_secret": {"label": "SHA1(ник + время + секрет)", "algo": "sha1", "formula": "{nick}{time}{secret}"},
     "md5_nick_time_secret": {"label": "MD5(ник + время + секрет)", "algo": "md5", "formula": "{nick}{time}{secret}"},
     "sha256_nick_time_secret": {"label": "SHA256(ник + время + секрет)", "algo": "sha256", "formula": "{nick}{time}{secret}"},
