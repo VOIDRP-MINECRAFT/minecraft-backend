@@ -45,6 +45,8 @@ V2_MAGIC = 0x733A
 
 KNOWN_PROVIDERS = [
     ("minecraftrating", "minecraftrating"),
+    ("minecraft-statistic", "minecraft-statistic"),
+    ("millida", "millida"),
     ("hotmc", "hotmc"),
     ("tmonitoring", "tmonitoring"),
     ("monitoringminecraft", "monitoringminecraft"),
