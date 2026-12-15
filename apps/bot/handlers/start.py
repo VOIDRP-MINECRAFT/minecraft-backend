@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from apps.api.app.models.user import User
 from apps.bot import texts
-from apps.bot.keyboards import link_kb
+from apps.bot.keyboards import link_kb, vote_kb
 from apps.bot.permissions import can_manage_games, can_publish_any_news
 from apps.bot.services.linking import issue_link_token
 
@@ -34,11 +34,22 @@ async def cmd_start(message: Message, user: User | None, perms: set[str], sessio
         name = user.telegram_username or user.site_login
         await message.answer(
             texts.WELCOME_LINKED.format(name=name, roles=_roles_line(user, perms)),
+            reply_markup=vote_kb(),
         )
         return
     url = issue_link_token(session, message.from_user.id, message.from_user.username)
     await message.answer(texts.WELCOME_UNLINKED, reply_markup=link_kb(url))
     await message.answer(texts.LINK_HINT)
+
+
+@router.message(Command("vote"))
+async def cmd_vote(message: Message) -> None:
+    await message.answer(
+        "🎁 <b>Голосование за VoidRP</b>\n\n"
+        "Поддержи проект на мониторингах раз в день — награда придёт автоматически в игре!\n"
+        "Единый IP: <code>void-rp.ru</code>",
+        reply_markup=vote_kb(),
+    )
 
 
 @router.message(Command("whoami"))

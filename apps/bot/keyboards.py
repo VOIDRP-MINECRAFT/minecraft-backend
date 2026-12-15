@@ -11,6 +11,14 @@ def link_kb(url: str) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
+def vote_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🎁 Голосовать за награды", url="https://void-rp.ru/vote")
+    kb.button(text="📊 Статус серверов", url="https://void-rp.ru/status")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
 def servers_kb(servers: list) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for s in servers:
