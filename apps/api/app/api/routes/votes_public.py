@@ -3,16 +3,38 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from apps.api.app.dependencies.auth import get_optional_current_user
 from apps.api.app.core import votes
 from apps.api.app.db import get_db_session
 from apps.api.app.models.game_server import GameServer
+from apps.api.app.models.user import User
 
 router = APIRouter(prefix="/votes", tags=["votes"])
+
+
+@router.get("/public")
+def public_votes(
+    session: Annotated[Session, Depends(get_db_session)],
+    current_user: Annotated[User | None, Depends(get_optional_current_user)] = None,
+    server: str | None = Query(default=None),
+) -> dict:
+    srv: GameServer | None = None
+    if server:
+        srv = session.scalar(select(GameServer).where(GameServer.slug == server.lower()))
+    if srv is None:
+        srv = session.scalar(
+            select(GameServer)
+            .where(GameServer.is_visible.is_(True), GameServer.staff_only.is_(False))
+            .order_by(GameServer.is_default.desc(), GameServer.sort_order.asc())
+        )
+    if srv is None:
+        raise HTTPException(status_code=404, detail="Server not found")
+    return votes.public_summary(session, srv, user_id=current_user.id if current_user else None)
 
 
 @router.api_route("/{slug}/{provider}", methods=["GET", "POST"], response_class=PlainTextResponse)

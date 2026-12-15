@@ -39,6 +39,7 @@ class StreakStep(BaseModel):
 class VoteProvider(BaseModel):
     key: str = Field(max_length=32)
     name: str = Field(default="", max_length=60)
+    vote_url: str = Field(default="", max_length=300)
     secret: str = Field(default="", max_length=200)
     nick_field: str = Field(default="nick", max_length=40)
     time_field: str = Field(default="time", max_length=40)

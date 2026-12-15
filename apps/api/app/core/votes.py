@@ -46,7 +46,7 @@ class VoteRejected(Exception):
 
 
 def provider_defaults() -> dict[str, Any]:
-    return {"key": "", "name": "", "secret": "", "nick_field": "nick", "time_field": "time", "sign_field": "sign",
+    return {"key": "", "name": "", "vote_url": "", "secret": "", "nick_field": "nick", "time_field": "time", "sign_field": "sign",
             "algo": "sha1", "formula": "{nick}{time}{secret}", "ok_text": "ok", "max_skew_minutes": 60}
 
 
@@ -125,3 +125,85 @@ def stats(session: Session, server: GameServer, days: int = 30) -> list[dict[str
                            .where(MonitoringVote.server_id == server.id, MonitoringVote.vote_day >= since)
                            .group_by(MonitoringVote.provider)).all()
     return [{"provider": p, "votes": n, "players": u} for p, n, u in rows]
+
+
+def public_summary(session: Session, server: GameServer, user_id=None, days: int = 30) -> dict[str, Any]:
+    from datetime import timedelta
+
+    cfg = settings(server)
+    vcfg = cfg.get("votes") or {}
+    now_msk = datetime.now(MSK)
+    today = now_msk.date()
+    since = today - timedelta(days=days)
+    next_reset = (now_msk + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+
+    voted_today_keys: set[str] = set()
+    my_votes_30d = 0
+    if user_id is not None:
+        acct = session.scalar(select(PlayerAccount).where(PlayerAccount.user_id == user_id))
+        nick_norm = acct.minecraft_nickname_normalized if acct else None
+        if nick_norm:
+            today_rows = session.scalars(
+                select(MonitoringVote.provider).where(
+                    MonitoringVote.server_id == server.id,
+                    MonitoringVote.vote_day == today,
+                    func.lower(MonitoringVote.nickname) == nick_norm,
+                )
+            ).all()
+            voted_today_keys = set(today_rows)
+            my_votes_30d = int(
+                session.scalar(
+                    select(func.count()).select_from(MonitoringVote).where(
+                        MonitoringVote.server_id == server.id,
+                        MonitoringVote.vote_day >= since,
+                        func.lower(MonitoringVote.nickname) == nick_norm,
+                    )
+                )
+                or 0
+            )
+
+    providers = []
+    for raw in vcfg.get("providers") or []:
+        key = str(raw.get("key") or "").strip()
+        if not key:
+            continue
+        providers.append({
+            "key": key,
+            "name": str(raw.get("name") or key),
+            "vote_url": str(raw.get("vote_url") or "").strip(),
+            "voted_today": key in voted_today_keys,
+        })
+
+    lb_rows = session.execute(
+        select(MonitoringVote.nickname, func.count().label("cnt"))
+        .where(MonitoringVote.server_id == server.id, MonitoringVote.vote_day >= since)
+        .group_by(MonitoringVote.nickname)
+        .order_by(func.count().desc(), MonitoringVote.nickname.asc())
+        .limit(10)
+    ).all()
+
+    total_votes_30d = int(
+        session.scalar(
+            select(func.count()).select_from(MonitoringVote).where(
+                MonitoringVote.server_id == server.id,
+                MonitoringVote.vote_day >= since,
+            )
+        )
+        or 0
+    )
+
+    return {
+        "server": {
+            "slug": server.slug,
+            "name": server.name,
+            "host": server.host,
+            "port": server.port,
+        },
+        "enabled": bool(vcfg.get("enabled")),
+        "reward_text": str(vcfg.get("message") or "").strip(),
+        "providers": providers,
+        "leaderboard_30d": [{"nickname": nick, "votes": int(cnt)} for nick, cnt in lb_rows],
+        "total_votes_30d": total_votes_30d,
+        "my_votes_30d": my_votes_30d,
+        "next_reset_msk": next_reset.isoformat(),
+    }
