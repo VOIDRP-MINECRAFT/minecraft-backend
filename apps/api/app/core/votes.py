@@ -196,6 +196,54 @@ def public_summary(session: Session, server: GameServer, user_id=None, days: int
         or 0
     )
 
+    # Pull reward & streak showcase from the active voting server (e.g. SkyBlock while Desert is paused)
+    reward_srv = server
+    reward_cfg = cfg
+    if not vcfg.get("enabled"):
+        alt_servers = session.scalars(
+            select(GameServer)
+            .where(GameServer.is_visible.is_(True), GameServer.staff_only.is_(False))
+            .order_by(GameServer.sort_order.asc())
+        ).all()
+        for alt in alt_servers:
+            acfg = settings(alt)
+            if (acfg.get("votes") or {}).get("enabled"):
+                reward_srv = alt
+                reward_cfg = acfg
+                break
+
+    rvcfg = reward_cfg.get("votes") or {}
+
+    def _clean_reward_msg(raw_msg: str) -> str:
+        txt = (raw_msg or "").replace("{player}", "").replace("✦", "").strip()
+        if "!" in txt:
+            after = txt.split("!", 1)[1].strip()
+            if after:
+                return after.rstrip(".")
+        return txt.rstrip(".")
+
+    streak_milestones: list[dict[str, Any]] = []
+    if reward_cfg.get("enabled"):
+        streak_milestones.append({
+            "day": 2,
+            "kind": "day2",
+            "reward": _clean_reward_msg(str(reward_cfg.get("reward_message") or reward_cfg.get("reward_label") or "")),
+        })
+    if reward_cfg.get("streak_enabled"):
+        for item in sorted(reward_cfg.get("streak") or [], key=lambda x: int(x.get("day") or 0)):
+            d = int(item.get("day") or 0)
+            if d > 0:
+                streak_milestones.append({
+                    "day": d,
+                    "kind": "streak",
+                    "reward": _clean_reward_msg(str(item.get("message") or "")),
+                })
+
+    my_streak = 0
+    if user_id is not None:
+        from apps.api.app.core.retention import streak_of
+        my_streak = int(streak_of(session, user_id, reward_srv.id, today) or 0)
+
     return {
         "server": {
             "slug": server.slug,
@@ -203,11 +251,17 @@ def public_summary(session: Session, server: GameServer, user_id=None, days: int
             "host": server.host,
             "port": server.port,
         },
-        "enabled": bool(vcfg.get("enabled")),
-        "reward_text": str(vcfg.get("message") or "").strip(),
+        "rewards_server": {
+            "slug": reward_srv.slug,
+            "name": reward_srv.name,
+        },
+        "enabled": bool(rvcfg.get("enabled")),
+        "reward_text": _clean_reward_msg(str(rvcfg.get("message") or "")),
         "providers": providers,
         "leaderboard_30d": [{"nickname": nick, "votes": int(cnt)} for nick, cnt in lb_rows],
         "total_votes_30d": total_votes_30d,
         "my_votes_30d": my_votes_30d,
+        "my_streak": my_streak,
+        "streak_milestones": streak_milestones,
         "next_reset_msk": next_reset.isoformat(),
     }
