@@ -37,6 +37,8 @@ class Settings(BaseSettings):
     # Base64-encoded 32-byte secret shared with the WebGUI Fabric mod (config/webgui/server.json).
     # Used to verify ?webgui_token= query params on game-ui routes.
     webgui_token_secret_base64: str = Field(default="")
+    # Shared HMAC-SHA256 secret for two-way SSO bridge with VoidTop (monitoring.void-rp.ru).
+    void_sso_secret: str = Field(default="")
     # The platform's main server: the one that owns everything that predates multi-server —
     # the WebGUI token secret (game-ui pages), the legacy GAME_AUTH_SHARED_SECRET, the .env
     # EasyDonate shop and crash reports without a server. NOT the same as the site's default

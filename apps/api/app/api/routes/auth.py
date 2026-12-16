@@ -307,3 +307,142 @@ def reset_password(
         ) from exc
 
     return EmailActionResponse(message="Пароль успешно изменён.")
+
+
+# ── Two-way SSO bridge with VoidTop (monitoring.void-rp.ru) ─────────────────
+
+_ALLOWED_RF_EMAIL_DOMAINS = frozenset({
+    "mail.ru", "bk.ru", "inbox.ru", "list.ru", "internet.ru", "mail.ua",
+    "yandex.ru", "ya.ru", "yandex.com", "yandex.by", "yandex.kz", "yandex.ua",
+    "rambler.ru", "lenta.ru", "autorambler.ru", "myrambler.ru", "ro.ru", "rambler.ua",
+    "vk.com", "xmail.ru",
+})
+
+
+def _sso_b64u_encode(raw: bytes) -> str:
+    import base64
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _sso_b64u_decode(val: str) -> bytes:
+    import base64
+    pad = "=" * (-len(val) % 4)
+    return base64.urlsafe_b64decode(val + pad)
+
+
+def _sign_sso_ticket(secret: str, payload: dict) -> str:
+    import hashlib
+    import hmac
+    import json
+    body = _sso_b64u_encode(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    sig = _sso_b64u_encode(hmac.new(secret.encode("utf-8"), body.encode("ascii"), hashlib.sha256).digest())
+    return f"{body}.{sig}"
+
+
+def _verify_sso_ticket(secret: str, ticket: str, expected_iss: str, expected_aud: str) -> dict:
+    import hashlib
+    import hmac
+    import json
+    import time
+
+    parts = (ticket or "").strip().split(".")
+    if len(parts) != 2:
+        raise HTTPException(status_code=400, detail="Некорректный формат SSO-тикета")
+    body, sig = parts
+    expected_sig = _sso_b64u_encode(hmac.new(secret.encode("utf-8"), body.encode("ascii"), hashlib.sha256).digest())
+    if not hmac.compare_digest(sig, expected_sig):
+        raise HTTPException(status_code=401, detail="Подпись SSO-тикета недействительна")
+    try:
+        data = json.loads(_sso_b64u_decode(body).decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Повреждённый SSO-тикет") from exc
+    if data.get("iss") != expected_iss or data.get("aud") != expected_aud:
+        raise HTTPException(status_code=401, detail="Неверная область действия SSO-тикета")
+    if int(data.get("exp", 0)) < int(time.time()):
+        raise HTTPException(status_code=401, detail="Срок действия SSO-тикета истёк, попробуйте ещё раз")
+    return data
+
+
+def _is_allowed_rf_email(email: str) -> bool:
+    e = (email or "").strip().lower()
+    if "@" not in e:
+        return False
+    return e.rsplit("@", 1)[1] in _ALLOWED_RF_EMAIL_DOMAINS
+
+
+from pydantic import BaseModel, Field as _Field
+from apps.api.app.dependencies.auth import get_current_user as _get_current_user
+from apps.api.app.models.user import User as _UserModel
+
+
+class _SsoTicketExchangeRequest(BaseModel):
+    ticket: str = _Field(min_length=16, max_length=2048)
+
+
+@router.post("/sso/voidtop-ticket")
+def issue_voidtop_sso_ticket(
+    current_user: Annotated[_UserModel, Depends(_get_current_user)],
+) -> dict:
+    import time
+
+    settings = get_settings()
+    secret = (settings.void_sso_secret or "").strip()
+    if not secret:
+        raise HTTPException(status_code=503, detail="SSO-связка с VoidTop не настроена на сервере")
+
+    now = int(time.time())
+    mc_nick = ""
+    if current_user.player_account and current_user.player_account.minecraft_nickname:
+        mc_nick = current_user.player_account.minecraft_nickname
+
+    ticket = _sign_sso_ticket(
+        secret,
+        {
+            "iss": "voidrp",
+            "aud": "voidtop",
+            "sub": str(current_user.id),
+            "email": current_user.email,
+            "username": current_user.site_login,
+            "mc_nickname": mc_nick,
+            "is_admin": bool(current_user.is_admin),
+            "iat": now,
+            "exp": now + 90,
+        },
+    )
+    return {"ticket": ticket, "expires_in": 90}
+
+
+@router.post("/sso/voidtop-exchange")
+def exchange_voidtop_sso_ticket(
+    payload: _SsoTicketExchangeRequest,
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict:
+    from sqlalchemy import or_, select
+
+    settings = get_settings()
+    secret = (settings.void_sso_secret or "").strip()
+    if not secret:
+        raise HTTPException(status_code=503, detail="SSO-связка с VoidTop не настроена на сервере")
+
+    data = _verify_sso_ticket(secret, payload.ticket, expected_iss="voidtop", expected_aud="voidrp")
+    email = str(data.get("email") or "").strip().lower()
+    username = str(data.get("username") or "").strip()
+    mc_nickname = str(data.get("mc_nickname") or "").strip()
+
+    existing_user = None
+    conds = []
+    if email:
+        conds.append(_UserModel.email_normalized == email)
+    if username:
+        conds.append(_UserModel.site_login_normalized == username.lower())
+    if conds:
+        existing_user = session.scalar(select(_UserModel).where(or_(*conds)))
+
+    return {
+        "exists": existing_user is not None,
+        "existing_login": existing_user.site_login if existing_user else None,
+        "username": username,
+        "mc_nickname": mc_nickname or username,
+        "email": email,
+        "email_allowed_rf": _is_allowed_rf_email(email),
+    }
