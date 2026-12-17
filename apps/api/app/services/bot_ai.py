@@ -35,11 +35,14 @@ logger = logging.getLogger("voidrp.bot_ai")
 DATA_DIR = Path(__file__).resolve().parents[4] / "data"
 AI_CONFIG_FILE = DATA_DIR / "bot_ai.json"
 AI_SECRETS_FILE = DATA_DIR / "bot_ai_secrets.json"
+SKYBLOCK_DATA_DIR = Path("/mnt/ssd/skyblock/plugins/VoidRpSkyblock")
 
 DEFAULT_SYSTEM_PROMPT = (
     "Ты обычный русскоязычный игрок на Minecraft-сервере VoidRP (SkyBlock / OneBlock). "
     "Отвечай коротко (1-2 предложения), естественно, в стиле живого игрока в чате Minecraft "
-    "(можно с лёгким сленгом, без официоза и без упоминаний, что ты ИИ или бот). "
+    "(без официоза и без упоминаний, что ты ИИ или бот). "
+    "СТРОГО опирайся на свой реальный прогресс из карточки игрока (фаза, сломанные блоки, баланс, уровень острова): "
+    "НИКОГДА не выдумывай фермы, алмазы, постройки или монеты, которых у тебя нет. "
     "Если сообщение не требует ответа или адресовано конкретно другому игроку — вызови инструмент noop."
 )
 
@@ -148,6 +151,49 @@ def _mask_key(key: str | None) -> str:
     if len(k) <= 8:
         return "••••"
     return f"{k[:4]}••••{k[-4:]}"
+
+
+_SB_CACHE: tuple[float, dict[str, dict[str, Any]]] = (0.0, {})
+
+
+def _read_skyblock_player_state(nick: str) -> str:
+    """Read real SkyBlock island progress + economy balance from VoidRpSkyblock JSON files (10s cache)."""
+    global _SB_CACHE
+    now = time.monotonic()
+    cached_at, by_nick = _SB_CACHE
+    if now - cached_at > 10.0:
+        by_nick = {}
+        try:
+            eco_path = SKYBLOCK_DATA_DIR / "economy.json"
+            eco: dict[str, int] = json.loads(eco_path.read_text(encoding="utf-8")) if eco_path.exists() else {}
+            isl_path = SKYBLOCK_DATA_DIR / "islands.json"
+            if isl_path.exists():
+                raw = json.loads(isl_path.read_text(encoding="utf-8"))
+                for isl in raw.get("islands") or []:
+                    owner = str(isl.get("ownerName") or "").strip()
+                    uuid = str(isl.get("ownerUuid") or "").strip()
+                    if owner:
+                        by_nick[owner.lower()] = {
+                            "mode": isl.get("mode", "ONEBLOCK"),
+                            "blocks_broken": int(isl.get("blocksBroken") or 0),
+                            "phase": int(isl.get("phaseIndex") or 0) + 1,
+                            "level": int(isl.get("level") or 1),
+                            "balance": int(eco.get(uuid, 0)),
+                        }
+        except Exception:
+            pass
+        _SB_CACHE = (now, by_nick)
+
+    info = by_nick.get(nick.lower())
+    if not info:
+        return "Твой реальный прогресс: ты только зашёл на SkyBlock, острова и монет пока нет (баланс 0)."
+    return (
+        f"Твой реальный прогресс на SkyBlock:\n"
+        f"- Режим острова: {info['mode']}, фаза #{info['phase']}, уровень острова: {info['level']}\n"
+        f"- Сломано блоков на острове: {info['blocks_broken']}\n"
+        f"- Баланс: {info['balance']} монет\n"
+        f"ВАЖНО: Не выдумывай то, чего у тебя нет (если сломано мало блоков и баланс небольшой — так и говори как новичок)."
+    )
 
 
 @dataclass
@@ -413,10 +459,13 @@ class BotAiAgent:
         rt.req_timestamps.append(now)
 
         history_text = "\n".join(list(rt.chat_history)[-10:])
+        progress_card = _read_skyblock_player_state(speaker_nick) if slug == "skyblock" else ""
         user_prompt = (
             f"Твой ник: {speaker_nick}. Сервер: {slug}.\n"
+            f"{progress_card}\n\n"
             f"Последние сообщения в чате:\n{history_text}\n\n"
-            f"Реши, стоит ли ответить или выполнить команду. Если отвечать не нужно — вызови noop."
+            f"Реши, стоит ли ответить или выполнить команду. Отвечай честно по своему реальному прогрессу. "
+            f"Если отвечать не нужно — вызови noop."
         )
 
         api_base = cfg.api_base.rstrip("/")
@@ -529,10 +578,12 @@ class BotAiAgent:
             "спроси, кто сколько уже накопил монет или на каком уровне острова",
         ]
         recent = "\n".join(list(rt.chat_history)[-6:]) or "(в чате тихо)"
+        progress_card = _read_skyblock_player_state(speaker_nick) if slug == "skyblock" else ""
         user_prompt = (
             f"Твой ник: {speaker_nick}. Сервер: {slug}.\n"
+            f"{progress_card}\n\n"
             f"Последние сообщения в чате:\n{recent}\n\n"
-            f"В чате сейчас тишина — {random.choice(topics)}. "
+            f"В чате сейчас тишина — {random.choice(topics)}, строго опираясь на свой реальный прогресс выше. "
             f"Вызови send_chat с 1 короткой естественной фразой (до 85 символов, без кавычек)."
         )
         api_base = cfg.api_base.rstrip("/")
