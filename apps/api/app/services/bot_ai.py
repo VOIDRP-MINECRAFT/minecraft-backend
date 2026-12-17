@@ -598,8 +598,72 @@ class BotAiAgent:
             },
         }
 
+    async def get_snapshot_async(self, server_slug: str) -> dict[str, Any]:
+        slug = (server_slug or "skyblock").strip().lower()
+        base = self._botpool_base()
+        try:
+            async with httpx.AsyncClient(timeout=4.0, trust_env=False) as client:
+                resp = await client.get(f"{base}/api/ai/snapshot/{slug}", headers=self._botpool_headers())
+                if resp.status_code == 200:
+                    return resp.json()
+        except Exception:
+            pass
+        return self.get_snapshot(slug)
+
+    async def update_config_async(self, server_slug: str, body: BotAiUpdateBody) -> dict[str, Any]:
+        slug = (server_slug or "skyblock").strip().lower()
+        snap = self.update_config(slug, body)
+        cfg = self.get_config(slug)
+        payload = cfg.model_dump()
+        payload["clear_api_key"] = body.clear_api_key
+        if not body.clear_api_key:
+            key = self.get_api_key(slug)
+            if key:
+                payload["api_key"] = key
+        try:
+            async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
+                resp = await client.post(
+                    f"{self._botpool_base()}/api/ai/config/{slug}",
+                    json=payload,
+                    headers=self._botpool_headers(),
+                )
+                if resp.status_code == 200:
+                    return resp.json()
+        except Exception as exc:
+            logger.warning("Failed to push AI config to Rust botpool: %s", exc)
+        return snap
+
+    async def _sync_all_to_rust(self) -> None:
+        await asyncio.sleep(2.0)
+        for slug, cfg in list(self.configs.items()):
+            payload = cfg.model_dump()
+            key = self.get_api_key(slug)
+            if key:
+                payload["api_key"] = key
+            try:
+                async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
+                    await client.post(
+                        f"{self._botpool_base()}/api/ai/config/{slug}",
+                        json=payload,
+                        headers=self._botpool_headers(),
+                    )
+            except Exception:
+                pass
+
     async def test_connection(self, server_slug: str, body: BotAiTestBody) -> dict[str, Any]:
         slug = (server_slug or "skyblock").strip().lower()
+        try:
+            async with httpx.AsyncClient(timeout=20.0, trust_env=False) as client:
+                resp = await client.post(
+                    f"{self._botpool_base()}/api/ai/test/{slug}",
+                    json=body.model_dump(),
+                    headers=self._botpool_headers(),
+                )
+                if resp.status_code == 200:
+                    return resp.json()
+        except Exception:
+            pass
+        # Fallback to direct Python check if Rust botpool is offline
         cfg = self.get_config(slug)
         api_key = (body.api_key or "").strip() or self.get_api_key(slug)
         if not api_key:
@@ -644,10 +708,10 @@ class BotAiAgent:
             return {"ok": False, "detail": f"Ошибка сети: {exc.__class__.__name__}: {exc}"}
 
     def start(self) -> None:
+        # DeepSeek AI brain now runs natively inside Rust voidrp-botpool!
+        # Python backend only syncs persisted configs/secrets on startup.
         if self._task is None or self._task.done():
-            self._task = asyncio.create_task(self._ws_loop(), name="voidrp-bot-ai-agent")
-        if self._proactive_task is None or self._proactive_task.done():
-            self._proactive_task = asyncio.create_task(self._proactive_loop(), name="voidrp-bot-ai-proactive")
+            self._task = asyncio.create_task(self._sync_all_to_rust(), name="voidrp-bot-ai-rust-sync")
 
     async def stop(self) -> None:
         for t in (self._task, self._proactive_task):

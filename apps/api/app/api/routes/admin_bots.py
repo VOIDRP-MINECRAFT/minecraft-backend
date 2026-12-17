@@ -223,7 +223,7 @@ async def get_bot_ai(
     session: Annotated[Session, Depends(get_db_session)],
 ) -> dict[str, Any]:
     slug, _ = _resolve_current_server(request, session)
-    return bot_ai_agent.get_snapshot(slug)
+    return await bot_ai_agent.get_snapshot_async(slug)
 
 
 @router.put("/ai", dependencies=[Depends(require_permission("bots.manage"))])
@@ -233,7 +233,7 @@ async def update_bot_ai(
     session: Annotated[Session, Depends(get_db_session)],
 ) -> dict[str, Any]:
     slug, _ = _resolve_current_server(request, session)
-    return bot_ai_agent.update_config(slug, body)
+    return await bot_ai_agent.update_config_async(slug, body)
 
 
 @router.post("/ai/test", dependencies=[Depends(require_permission("bots.manage"))])
