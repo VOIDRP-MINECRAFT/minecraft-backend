@@ -170,6 +170,10 @@ class Settings(BaseSettings):
     )
     launcher_job_dir: str = "/home/mironoouv/minecraft/voidrp_launcher_vue/.launcher-job"
 
+    # Load-test Minecraft bot pool service (Rust, bound to 127.0.0.1:8095).
+    botpool_url: str = "http://127.0.0.1:8095"
+    botpool_secret: str = ""
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

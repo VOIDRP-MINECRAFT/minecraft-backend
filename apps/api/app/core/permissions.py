@@ -52,6 +52,8 @@ PERMISSION_CATALOG: list[dict] = [
             {"key": "build.manage", "label": "Турнир стройки: участники (регистрация), призы, удаление турниров", "sensitive": True},
             {"key": "integration.view", "label": "Интеграция: инструкции, плагины, чек-лист подключения"},
             {"key": "integration.config", "label": "Интеграция: скачивать готовые конфиги с секретом сервера (после пароля)", "sensitive": True},
+            {"key": "bots.view", "label": "Нагрузочные боты: просмотр пула, статусов и живого чата", "sensitive": True},
+            {"key": "bots.manage", "label": "Нагрузочные боты: спавн, отправка сообщений/команд и отключение", "sensitive": True},
         ],
     },
     {
@@ -179,7 +181,7 @@ SERVER_SCOPED_PREFIXES: tuple[str, ...] = (
     "monitoring.", "mods.", "players.online.", "market.", "nations.", "anticheat.",
     "salary.", "backups.", "punishments.", "battlepass.", "upgrader.",
     "trader.", "news.", "files.", "plugins.", "donate.", "audit.", "feedback.", "mod_suggestions.",
-    "badges.", "game.", "items.", "integration.", "retention.", "royale.", "build.",
+    "badges.", "game.", "items.", "integration.", "retention.", "royale.", "build.", "bots.",
 )
 # Per-server keys outside those prefixes. Crash reports carry the server picked in the
 # launcher; the crash *rules* stay platform-wide, their buttons touch players' files.

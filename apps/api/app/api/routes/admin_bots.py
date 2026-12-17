@@ -1,0 +1,236 @@
+"""Admin panel proxy to the local Rust Minecraft load-test bot pool (127.0.0.1:8095).
+
+All endpoints are guarded by RBAC permissions (`bots.view` / `bots.manage`).
+The Rust binary never binds publicly and authenticates via `X-Botpool-Secret`.
+"""
+from __future__ import annotations
+
+import asyncio
+from typing import Annotated, Any
+from urllib.parse import urlencode
+from uuid import UUID
+
+import httpx
+import jwt
+import websockets
+from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from pydantic import BaseModel, Field
+from sqlalchemy import func, or_
+from sqlalchemy.orm import Session
+
+from apps.api.app.config import get_settings
+from apps.api.app.core.permissions import resolve_user_permissions
+from apps.api.app.core.security import decode_access_token
+from apps.api.app.db import get_db_session
+from apps.api.app.dependencies.admin import require_permission
+from apps.api.app.models.game_server import GameServer
+from apps.api.app.models.user import User
+from apps.api.app.services.play_ticket_service import PlayTicketService, PlayTicketValidationError
+
+router = APIRouter(prefix="/admin/bots", tags=["admin-bots"])
+
+TARGET_PRESETS = [
+    {"id": "skyblock", "label": "SkyBlock (Paper 26.4)", "host": "127.0.0.1", "port": 25570},
+    {"id": "mc_test", "label": "Тестовый стенд (mc_test)", "host": "127.0.0.1", "port": 25566},
+    {"id": "velocity", "label": "Velocity Proxy", "host": "127.0.0.1", "port": 25565},
+]
+
+
+def _botpool_headers() -> dict[str, str]:
+    s = get_settings()
+    return {"X-Botpool-Secret": s.botpool_secret} if s.botpool_secret else {}
+
+
+def _botpool_base() -> str:
+    return get_settings().botpool_url.rstrip("/")
+
+
+async def _proxy_request(method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    url = f"{_botpool_base()}{path}"
+    try:
+        async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
+            resp = await client.request(method, url, json=payload, headers=_botpool_headers())
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Сервис пула ботов недоступен ({exc.__class__.__name__}). Убедитесь, что voidrp-botpool запущен.",
+        ) from exc
+
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {"detail": resp.text}
+
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=resp.status_code, detail=data.get("detail") or "Ошибка сервиса ботов")
+    return data
+
+
+class SpawnBotsBody(BaseModel):
+    nicknames: list[str] = Field(default_factory=list)
+    prefix: str = Field(default="TestBot_", max_length=12)
+    count: int = Field(default=5, ge=1, le=50)
+    delay_ms: int = Field(default=200, ge=50, le=5000)
+    host: str = Field(default="127.0.0.1", max_length=64)
+    port: int = Field(default=25570, ge=1, le=65535)
+    login_password: str | None = Field(default=None, max_length=128)
+    auto_command: str | None = Field(default=None, max_length=256)
+    jitter: bool = True
+    use_play_tickets: bool = True
+
+
+class BotChatBody(BaseModel):
+    message: str = Field(min_length=1, max_length=256)
+
+
+class BroadcastChatBody(BaseModel):
+    message: str = Field(min_length=1, max_length=256)
+    delay_ms: int = Field(default=150, ge=50, le=3000)
+
+
+@router.get("", dependencies=[Depends(require_permission("bots.view"))])
+async def list_bots() -> dict[str, Any]:
+    try:
+        data = await _proxy_request("GET", "/api/bots")
+        data["service_online"] = True
+        data["presets"] = TARGET_PRESETS
+        return data
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+            return {
+                "service_online": False,
+                "active": 0,
+                "max_bots": 50,
+                "rss_mb": 0.0,
+                "bots": [],
+                "presets": TARGET_PRESETS,
+                "detail": exc.detail,
+            }
+        raise
+
+
+@router.post("/spawn", dependencies=[Depends(require_permission("bots.manage"))])
+async def spawn_bots(
+    body: SpawnBotsBody,
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, Any]:
+    issued_tickets: list[str] = []
+    if body.use_play_tickets and body.nicknames:
+        ticket_svc = PlayTicketService(session, get_settings())
+        for raw in body.nicknames[:50]:
+            nick = raw.strip().split(":", 1)[0].strip()
+            if len(nick) < 2:
+                continue
+            user = (
+                session.query(User)
+                .filter(
+                    or_(
+                        func.lower(User.minecraft_nickname) == nick.lower(),
+                        func.lower(User.username) == nick.lower(),
+                    )
+                )
+                .first()
+            )
+            if user is None:
+                continue
+            try:
+                ticket_svc.issue_for_user(
+                    user=user,
+                    launcher_version="botpool-1.0",
+                    launcher_platform="linux",
+                    issued_ip="127.0.0.1",
+                )
+                issued_tickets.append(nick)
+            except PlayTicketValidationError:
+                pass
+
+    res = await _proxy_request("POST", "/api/bots/spawn", body.model_dump(exclude={"use_play_tickets"}))
+    res["tickets_issued"] = issued_tickets
+    return res
+
+
+@router.post("/broadcast", dependencies=[Depends(require_permission("bots.manage"))])
+async def broadcast_chat(body: BroadcastChatBody) -> dict[str, Any]:
+    return await _proxy_request("POST", "/api/bots/broadcast", body.model_dump())
+
+
+@router.post("/stop-all", dependencies=[Depends(require_permission("bots.manage"))])
+async def stop_all_bots() -> dict[str, Any]:
+    return await _proxy_request("POST", "/api/bots/stop-all")
+
+
+@router.post("/{nick}/chat", dependencies=[Depends(require_permission("bots.manage"))])
+async def send_bot_chat(nick: str, body: BotChatBody) -> dict[str, Any]:
+    return await _proxy_request("POST", f"/api/bots/{nick}/chat", body.model_dump())
+
+
+@router.post("/{nick}/kick", dependencies=[Depends(require_permission("bots.manage"))])
+async def kick_bot(nick: str) -> dict[str, Any]:
+    return await _proxy_request("POST", f"/api/bots/{nick}/kick")
+
+
+@router.websocket("/ws/chat")
+async def ws_chat_proxy(
+    websocket: WebSocket,
+    session: Annotated[Session, Depends(get_db_session)],
+    token: str = Query(default=""),
+    server: str = Query(default=""),
+) -> None:
+    # Authenticate staff JWT + bots.view permission before accepting WS
+    if not token:
+        await websocket.close(code=4401)
+        return
+    try:
+        payload = decode_access_token(token)
+        user = session.get(User, UUID(payload["sub"]))
+    except (jwt.PyJWTError, KeyError, ValueError):
+        await websocket.close(code=4401)
+        return
+    if user is None or not user.is_active or not (user.is_admin or user.is_moderator):
+        await websocket.close(code=4403)
+        return
+
+    server_id = None
+    if server:
+        row = session.query(GameServer.id).filter(GameServer.slug == server).first()
+        server_id = row[0] if row else None
+    else:
+        row = session.query(GameServer.id).filter(GameServer.is_default.is_(True)).first()
+        server_id = row[0] if row else None
+
+    perms = resolve_user_permissions(user) if user.is_admin else resolve_user_permissions(user, server_id)
+    if "bots.view" not in perms:
+        await websocket.close(code=4403)
+        return
+
+    await websocket.accept()
+
+    settings = get_settings()
+    ws_base = settings.botpool_url.rstrip("/").replace("http://", "ws://").replace("https://", "wss://")
+    qs = urlencode({"secret": settings.botpool_secret}) if settings.botpool_secret else ""
+    upstream_url = f"{ws_base}/api/ws/chat" + (f"?{qs}" if qs else "")
+
+    try:
+        async with websockets.connect(upstream_url, proxy=None) as upstream:
+            async def from_upstream():
+                async for msg in upstream:
+                    if isinstance(msg, str):
+                        await websocket.send_text(msg)
+
+            async def from_client():
+                try:
+                    while True:
+                        await websocket.receive_text()
+                except WebSocketDisconnect:
+                    pass
+
+            t1 = asyncio.create_task(from_upstream())
+            t2 = asyncio.create_task(from_client())
+            done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+            for p in pending:
+                p.cancel()
+    except Exception:
+        try:
+            await websocket.close(code=1011)
+        except Exception:
+            pass
