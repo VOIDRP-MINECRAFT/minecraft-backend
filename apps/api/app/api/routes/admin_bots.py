@@ -14,8 +14,9 @@ import httpx
 import jwt
 import websockets
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from apps.api.app.config import get_settings
@@ -24,6 +25,7 @@ from apps.api.app.core.security import decode_access_token
 from apps.api.app.db import get_db_session
 from apps.api.app.dependencies.admin import require_permission
 from apps.api.app.models.game_server import GameServer
+from apps.api.app.models.player_account import PlayerAccount
 from apps.api.app.models.user import User
 from apps.api.app.services.play_ticket_service import PlayTicketService, PlayTicketValidationError
 
@@ -121,16 +123,12 @@ async def spawn_bots(
             nick = raw.strip().split(":", 1)[0].strip()
             if len(nick) < 2:
                 continue
-            user = (
-                session.query(User)
-                .filter(
-                    or_(
-                        func.lower(User.minecraft_nickname) == nick.lower(),
-                        func.lower(User.username) == nick.lower(),
-                    )
-                )
+            pa = (
+                session.query(PlayerAccount)
+                .filter(func.lower(PlayerAccount.minecraft_nickname) == nick.lower())
                 .first()
             )
+            user = pa.user if pa is not None else None
             if user is None:
                 continue
             try:
@@ -141,7 +139,7 @@ async def spawn_bots(
                     issued_ip="127.0.0.1",
                 )
                 issued_tickets.append(nick)
-            except PlayTicketValidationError:
+            except (PlayTicketValidationError, Exception):
                 pass
 
     res = await _proxy_request("POST", "/api/bots/spawn", body.model_dump(exclude={"use_play_tickets"}))
@@ -167,6 +165,65 @@ async def send_bot_chat(nick: str, body: BotChatBody) -> dict[str, Any]:
 @router.post("/{nick}/kick", dependencies=[Depends(require_permission("bots.manage"))])
 async def kick_bot(nick: str) -> dict[str, Any]:
     return await _proxy_request("POST", f"/api/bots/{nick}/kick")
+
+
+@router.get("/stream")
+async def sse_chat_stream(
+    session: Annotated[Session, Depends(get_db_session)],
+    token: str = Query(default=""),
+    server: str = Query(default=""),
+) -> StreamingResponse:
+    """SSE chat stream (works through any HTTP/2 nginx proxy without WebSocket Upgrade)."""
+    if not token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing token")
+    try:
+        payload = decode_access_token(token)
+        user = session.get(User, UUID(payload["sub"]))
+    except (jwt.PyJWTError, KeyError, ValueError) as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token") from exc
+    if user is None or not user.is_active or not (user.is_admin or user.is_moderator):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Staff access required")
+
+    server_id = None
+    if server:
+        row = session.query(GameServer.id).filter(GameServer.slug == server).first()
+        server_id = row[0] if row else None
+    else:
+        row = session.query(GameServer.id).filter(GameServer.is_default.is_(True)).first()
+        server_id = row[0] if row else None
+
+    perms = resolve_user_permissions(user) if user.is_admin else resolve_user_permissions(user, server_id)
+    if "bots.view" not in perms:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Missing permission: bots.view")
+
+    settings = get_settings()
+    ws_base = settings.botpool_url.rstrip("/").replace("http://", "ws://").replace("https://", "wss://")
+    qs = urlencode({"secret": settings.botpool_secret}) if settings.botpool_secret else ""
+    upstream_url = f"{ws_base}/api/ws/chat" + (f"?{qs}" if qs else "")
+
+    async def event_gen():
+        yield ": connected\n\n"
+        try:
+            async with websockets.connect(upstream_url, proxy=None) as upstream:
+                while True:
+                    try:
+                        msg = await asyncio.wait_for(upstream.recv(), timeout=20.0)
+                        if isinstance(msg, str):
+                            yield f"data: {msg}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": ping\n\n"
+        except Exception:
+            yield ": closed\n\n"
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.websocket("/ws/chat")
