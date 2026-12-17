@@ -494,8 +494,7 @@ class BotScheduler:
                     "activity_commands": cfg.activity_commands,
                 }
                 if cfg.auto_island and (slug == "skyblock" or cfg.port == 25570):
-                    mode = "oneblock" if random.random() < 0.7 else "classic"
-                    spawn_payload["auto_command"] = f"/is create {mode};/is home"
+                    spawn_payload["auto_command"] = "/is create oneblock;/is home"
                 s_resp = await client.post(f"{base}/api/bots/spawn", json=spawn_payload, headers=headers)
                 if s_resp.status_code < 400:
                     self._record_event(slug, cfg, f"+ Зашли: {', '.join(chosen)} (цель {target})")
