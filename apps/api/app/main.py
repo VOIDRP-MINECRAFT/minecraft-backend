@@ -22,11 +22,14 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        from apps.api.app.services.bot_ai import bot_ai_agent
         from apps.api.app.services.bot_scheduler import bot_scheduler
         bot_scheduler.start()
+        bot_ai_agent.start()
         try:
             yield
         finally:
+            await bot_ai_agent.stop()
             await bot_scheduler.stop()
 
     app = FastAPI(

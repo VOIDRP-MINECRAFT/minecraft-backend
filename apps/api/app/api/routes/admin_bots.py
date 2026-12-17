@@ -29,6 +29,7 @@ from apps.api.app.dependencies.admin import request_server_id, require_permissio
 from apps.api.app.models.game_server import GameServer
 from apps.api.app.models.player_account import PlayerAccount
 from apps.api.app.models.user import User
+from apps.api.app.services.bot_ai import BotAiTestBody, BotAiUpdateBody, bot_ai_agent
 from apps.api.app.services.bot_scheduler import (
     BotScheduleConfig,
     bot_scheduler,
@@ -205,6 +206,35 @@ async def update_bot_schedule(
     slug, _ = _resolve_current_server(request, session)
     bot_scheduler.update_config(slug, body)
     return bot_scheduler.get_snapshot(slug)
+
+
+@router.get("/ai", dependencies=[Depends(require_permission("bots.view"))])
+async def get_bot_ai(
+    request: Request,
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, Any]:
+    slug, _ = _resolve_current_server(request, session)
+    return bot_ai_agent.get_snapshot(slug)
+
+
+@router.put("/ai", dependencies=[Depends(require_permission("bots.manage"))])
+async def update_bot_ai(
+    body: BotAiUpdateBody,
+    request: Request,
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, Any]:
+    slug, _ = _resolve_current_server(request, session)
+    return bot_ai_agent.update_config(slug, body)
+
+
+@router.post("/ai/test", dependencies=[Depends(require_permission("bots.manage"))])
+async def test_bot_ai(
+    body: BotAiTestBody,
+    request: Request,
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, Any]:
+    slug, _ = _resolve_current_server(request, session)
+    return await bot_ai_agent.test_connection(slug, body)
 
 
 @router.delete("/accounts", dependencies=[Depends(require_permission("bots.manage"))])
