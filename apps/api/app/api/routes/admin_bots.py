@@ -21,6 +21,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from apps.api.app.config import get_settings
+from apps.api.app.core.legal_documents import DOC_DISTRIBUTION
 from apps.api.app.core.permissions import resolve_user_permissions
 from apps.api.app.core.security import decode_access_token, hash_password
 from apps.api.app.db import get_db_session
@@ -28,6 +29,7 @@ from apps.api.app.dependencies.admin import request_server_id, require_permissio
 from apps.api.app.models.game_server import GameServer
 from apps.api.app.models.player_account import PlayerAccount
 from apps.api.app.models.user import User
+from apps.api.app.services.consent_service import ConsentService
 from apps.api.app.services.play_ticket_service import PlayTicketService, PlayTicketValidationError
 
 router = APIRouter(prefix="/admin/bots", tags=["admin-bots"])
@@ -118,6 +120,21 @@ def _clean_mc_nick(raw: str) -> str:
     return "".join(c for c in nick_part if (c.isascii() and c.isalnum()) or c == "_")[:16]
 
 
+def _ensure_bot_consents(session: Session, user: User) -> None:
+    """Auto-accept legal consents for botpool accounts so VoidRpAuth skips pre-join dialogs."""
+    svc = ConsentService(session)
+    st = svc.status(user.id)
+    changed = False
+    for doc in st["missing"]:
+        svc.record(user.id, doc, granted=True, source="botpool", ip="127.0.0.1")
+        changed = True
+    if not st["distribution_answered"]:
+        svc.record(user.id, DOC_DISTRIBUTION, granted=False, source="botpool", options={}, ip="127.0.0.1")
+        changed = True
+    if changed:
+        session.commit()
+
+
 def _get_or_create_bot_user(
     session: Session,
     nick: str,
@@ -133,6 +150,8 @@ def _get_or_create_bot_user(
         .first()
     )
     if pa is not None and pa.user is not None:
+        if pa.user.signup_source == "botpool":
+            _ensure_bot_consents(session, pa.user)
         return pa.user, False
     if not auto_create:
         return None, False
@@ -166,6 +185,8 @@ def _get_or_create_bot_user(
     )
     session.add(user)
     session.add(account)
+    session.flush()
+    _ensure_bot_consents(session, user)
     session.commit()
     return user, True
 
