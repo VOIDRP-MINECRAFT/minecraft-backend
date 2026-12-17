@@ -115,7 +115,7 @@ async def list_bots() -> dict[str, Any]:
 
 def _clean_mc_nick(raw: str) -> str:
     nick_part = raw.strip().split(":", 1)[0].strip()
-    return "".join(c for c in nick_part if c.is_ascii_alphanumeric() or c == "_")[:16]
+    return "".join(c for c in nick_part if (c.isascii() and c.isalnum()) or c == "_")[:16]
 
 
 def _get_or_create_bot_user(
@@ -189,7 +189,7 @@ async def spawn_bots(
             if len(nick) >= 2:
                 target_nicks.append(nick)
     elif body.use_play_tickets or body.auto_create_accounts:
-        clean_prefix = "".join(c for c in body.prefix if c.is_ascii_alphanumeric() or c == "_")[:12] or "TestBot_"
+        clean_prefix = "".join(c for c in body.prefix if (c.isascii() and c.isalnum()) or c == "_")[:12] or "TestBot_"
         existing_nicks: set[str] = set()
         try:
             cur = await _proxy_request("GET", "/api/bots")
