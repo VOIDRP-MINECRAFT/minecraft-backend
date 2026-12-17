@@ -35,6 +35,7 @@ logger = logging.getLogger("voidrp.bot_ai")
 DATA_DIR = Path(__file__).resolve().parents[4] / "data"
 AI_CONFIG_FILE = DATA_DIR / "bot_ai.json"
 AI_SECRETS_FILE = DATA_DIR / "bot_ai_secrets.json"
+AI_USAGE_FILE = DATA_DIR / "bot_ai_usage.json"
 SKYBLOCK_DATA_DIR = Path("/mnt/ssd/skyblock/plugins/VoidRpSkyblock")
 
 DEFAULT_SYSTEM_PROMPT = (
@@ -121,7 +122,8 @@ SURVIVAL_TOOLS_SPEC: list[str] = [
 class BotAiConfig(BaseModel):
     enabled: bool = False
     api_base: str = Field(default="https://api.deepseek.com/v1", max_length=160)
-    model: str = Field(default="deepseek-chat", max_length=64)
+    model: str = Field(default="deepseek-flash", max_length=64)
+    budget_usd: float = Field(default=2.0, ge=0.1, le=1000.0)
     max_ai_bots: int = Field(default=3, ge=1, le=50)
     max_rpm: int = Field(default=6, ge=1, le=60)
     daily_token_limit: int = Field(default=150000, ge=1000, le=10_000_000)
@@ -196,6 +198,27 @@ def _read_skyblock_player_state(nick: str) -> str:
     )
 
 
+def _estimate_cost_usd(model: str, usage: dict[str, Any]) -> float:
+    """Compute exact USD cost from DeepSeek usage (cache hit/miss + output + peak/off-peak)."""
+    from datetime import timezone as _tz
+    now_utc = datetime.now(_tz.utc)
+    is_peak = now_utc.weekday() < 5 and (1 <= now_utc.hour < 4 or 6 <= now_utc.hour < 10)
+    mult = 2.0 if is_peak else 1.0
+
+    m = (model or "").lower()
+    if "pro" in m or "reasoner" in m:
+        hit_rate, miss_rate, out_rate = 0.022 * mult, 0.66 * mult, 1.98 * mult
+    else:
+        # deepseek-flash / deepseek-chat
+        hit_rate, miss_rate, out_rate = 0.003 * mult, 0.15 * mult, 0.60 * mult
+
+    prompt_total = int(usage.get("prompt_tokens") or 0)
+    hit = int(usage.get("prompt_cache_hit_tokens") or 0)
+    miss = int(usage.get("prompt_cache_miss_tokens") or max(0, prompt_total - hit))
+    out = int(usage.get("completion_tokens") or 0)
+    return (hit * hit_rate + miss * miss_rate + out * out_rate) / 1_000_000.0
+
+
 @dataclass
 class _AiServerRuntime:
     chat_history: deque[str] = field(default_factory=lambda: deque(maxlen=15))
@@ -205,6 +228,8 @@ class _AiServerRuntime:
     tokens_date: str = field(default_factory=lambda: date.today().isoformat())
     tokens_used_today: int = 0
     requests_today: int = 0
+    spent_today_usd: float = 0.0
+    spent_total_usd: float = 0.0
     last_error: str | None = None
 
 
@@ -212,9 +237,37 @@ class BotAiAgent:
     def __init__(self) -> None:
         self.configs: dict[str, BotAiConfig] = self._load_configs()
         self._secrets: dict[str, str] = self._load_secrets()
+        self._usage_totals: dict[str, float] = self._load_usage()
         self._rt: dict[str, _AiServerRuntime] = {}
         self._task: asyncio.Task[None] | None = None
         self._proactive_task: asyncio.Task[None] | None = None
+
+    def _load_usage(self) -> dict[str, float]:
+        try:
+            if AI_USAGE_FILE.exists():
+                raw = json.loads(AI_USAGE_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return {str(k): float(v) for k, v in raw.items()}
+        except Exception:
+            pass
+        return {}
+
+    def _save_usage(self) -> None:
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            AI_USAGE_FILE.write_text(json.dumps(self._usage_totals, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _record_usage(self, slug: str, model: str, usage: dict[str, Any]) -> None:
+        rt = self._runtime(slug)
+        cost = _estimate_cost_usd(model, usage)
+        rt.tokens_used_today += int(usage.get("total_tokens") or 0)
+        rt.requests_today += 1
+        rt.spent_today_usd += cost
+        rt.spent_total_usd = self._usage_totals.get(slug, 0.0) + cost
+        self._usage_totals[slug] = round(rt.spent_total_usd, 6)
+        self._save_usage()
 
     def _load_configs(self) -> dict[str, BotAiConfig]:
         out: dict[str, BotAiConfig] = {}
@@ -274,13 +327,14 @@ class BotAiAgent:
         slug = (server_slug or "skyblock").strip().lower()
         rt = self._rt.get(slug)
         if rt is None:
-            rt = _AiServerRuntime()
+            rt = _AiServerRuntime(spent_total_usd=self._usage_totals.get(slug, 0.0))
             self._rt[slug] = rt
         today = date.today().isoformat()
         if rt.tokens_date != today:
             rt.tokens_date = today
             rt.tokens_used_today = 0
             rt.requests_today = 0
+            rt.spent_today_usd = 0.0
         return rt
 
     def _log_action(self, slug: str, text: str) -> None:
@@ -317,6 +371,9 @@ class BotAiAgent:
                 "tokens_used_today": rt.tokens_used_today,
                 "daily_token_limit": cfg.daily_token_limit,
                 "requests_today": rt.requests_today,
+                "spent_today_usd": round(rt.spent_today_usd, 5),
+                "spent_total_usd": round(rt.spent_total_usd, 5),
+                "budget_usd": cfg.budget_usd,
                 "last_error": rt.last_error,
                 "recent_actions": list(rt.recent_actions),
             },
@@ -491,8 +548,7 @@ class BotAiAgent:
                 return
             data = resp.json()
             usage = data.get("usage") or {}
-            rt.tokens_used_today += int(usage.get("total_tokens") or 0)
-            rt.requests_today += 1
+            self._record_usage(slug, cfg.model, usage)
             rt.last_error = None
 
             msg = (data.get("choices") or [{}])[0].get("message") or {}
@@ -609,8 +665,7 @@ class BotAiAgent:
                 return
             data = resp.json()
             usage = data.get("usage") or {}
-            rt.tokens_used_today += int(usage.get("total_tokens") or 0)
-            rt.requests_today += 1
+            self._record_usage(slug, cfg.model, usage)
             rt.last_error = None
 
             msg = (data.get("choices") or [{}])[0].get("message") or {}
