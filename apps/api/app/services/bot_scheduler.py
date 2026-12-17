@@ -466,7 +466,12 @@ class BotScheduler:
 
             if active_count < target:
                 diff = target - active_count
-                step = 2 if diff >= 8 else 1
+                if diff >= 15:
+                    step = 5
+                elif diff >= 6:
+                    step = 3
+                else:
+                    step = 1
                 pool = self._build_candidate_pool(cfg)
                 available = [
                     n for n in pool
@@ -483,7 +488,7 @@ class BotScheduler:
                     "nicknames": chosen,
                     "host": cfg.host,
                     "port": cfg.port,
-                    "delay_ms": random.randint(450, 1400),
+                    "delay_ms": random.randint(550, 1100) if diff >= 6 else random.randint(450, 1400),
                     "jitter": cfg.jitter,
                     "activity": cfg.activity,
                     "activity_commands": cfg.activity_commands,
@@ -541,7 +546,21 @@ class BotScheduler:
                 except Exception as exc:
                     logger.warning("BotScheduler tick error (%s): %s", slug, exc)
 
-            wait_sec = random.uniform(14.0, 26.0) if any_enabled else 30.0
+            # Fast warm-restore wave when a server is far below target (e.g. after voidrp-botpool restart)
+            max_deficit = 0
+            for slug, cfg in self.configs.items():
+                if cfg.enabled:
+                    rt = self._runtime(slug)
+                    max_deficit = max(max_deficit, rt.last_target - rt.last_active)
+
+            if not any_enabled:
+                wait_sec = 30.0
+            elif max_deficit >= 15:
+                wait_sec = random.uniform(6.0, 9.0)
+            elif max_deficit >= 6:
+                wait_sec = random.uniform(8.0, 12.0)
+            else:
+                wait_sec = random.uniform(14.0, 26.0)
             self._wakeup.clear()
             try:
                 await asyncio.wait_for(self._wakeup.wait(), timeout=wait_sec)
