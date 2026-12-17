@@ -13,7 +13,7 @@ from uuid import UUID
 import httpx
 import jwt
 import websockets
-from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func
@@ -23,7 +23,7 @@ from apps.api.app.config import get_settings
 from apps.api.app.core.permissions import resolve_user_permissions
 from apps.api.app.core.security import decode_access_token
 from apps.api.app.db import get_db_session
-from apps.api.app.dependencies.admin import require_permission
+from apps.api.app.dependencies.admin import request_server_id, require_permission
 from apps.api.app.models.game_server import GameServer
 from apps.api.app.models.player_account import PlayerAccount
 from apps.api.app.models.user import User
@@ -114,36 +114,49 @@ async def list_bots() -> dict[str, Any]:
 @router.post("/spawn", dependencies=[Depends(require_permission("bots.manage"))])
 async def spawn_bots(
     body: SpawnBotsBody,
+    request: Request,
     session: Annotated[Session, Depends(get_db_session)],
 ) -> dict[str, Any]:
     issued_tickets: list[str] = []
+    missing_accounts: list[str] = []
     if body.use_play_tickets and body.nicknames:
-        ticket_svc = PlayTicketService(session, get_settings())
-        for raw in body.nicknames[:50]:
-            nick = raw.strip().split(":", 1)[0].strip()
-            if len(nick) < 2:
-                continue
-            pa = (
-                session.query(PlayerAccount)
-                .filter(func.lower(PlayerAccount.minecraft_nickname) == nick.lower())
-                .first()
-            )
-            user = pa.user if pa is not None else None
-            if user is None:
-                continue
-            try:
-                ticket_svc.issue_for_user(
-                    user=user,
-                    launcher_version="botpool-1.0",
-                    launcher_platform="linux",
-                    issued_ip="127.0.0.1",
+        # Pick server_id matching target port (25570 -> skyblock), falling back to request server
+        target_server_id = None
+        if body.port == 25570:
+            sb = session.query(GameServer.id).filter(GameServer.slug == "skyblock").first()
+            target_server_id = sb[0] if sb else None
+        if target_server_id is None:
+            target_server_id = request_server_id(request, session)
+
+        if target_server_id is not None:
+            ticket_svc = PlayTicketService(session, target_server_id)
+            for raw in body.nicknames[:50]:
+                nick = raw.strip().split(":", 1)[0].strip()
+                if len(nick) < 2:
+                    continue
+                pa = (
+                    session.query(PlayerAccount)
+                    .filter(func.lower(PlayerAccount.minecraft_nickname) == nick.lower())
+                    .first()
                 )
-                issued_tickets.append(nick)
-            except (PlayTicketValidationError, Exception):
-                pass
+                user = pa.user if pa is not None else None
+                if user is None:
+                    missing_accounts.append(nick)
+                    continue
+                try:
+                    ticket_svc.issue_for_user(
+                        user=user,
+                        launcher_version="botpool-1.0",
+                        launcher_platform="linux",
+                        issued_ip="127.0.0.1",
+                    )
+                    issued_tickets.append(nick)
+                except PlayTicketValidationError:
+                    missing_accounts.append(nick)
 
     res = await _proxy_request("POST", "/api/bots/spawn", body.model_dump(exclude={"use_play_tickets"}))
     res["tickets_issued"] = issued_tickets
+    res["missing_accounts"] = missing_accounts
     return res
 
 
