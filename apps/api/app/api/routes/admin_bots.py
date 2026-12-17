@@ -6,6 +6,7 @@ The Rust binary never binds publicly and authenticates via `X-Botpool-Secret`.
 from __future__ import annotations
 
 import asyncio
+import secrets
 from typing import Annotated, Any
 from urllib.parse import urlencode
 from uuid import UUID
@@ -21,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from apps.api.app.config import get_settings
 from apps.api.app.core.permissions import resolve_user_permissions
-from apps.api.app.core.security import decode_access_token
+from apps.api.app.core.security import decode_access_token, hash_password
 from apps.api.app.db import get_db_session
 from apps.api.app.dependencies.admin import request_server_id, require_permission
 from apps.api.app.models.game_server import GameServer
@@ -79,6 +80,7 @@ class SpawnBotsBody(BaseModel):
     auto_command: str | None = Field(default=None, max_length=256)
     jitter: bool = True
     use_play_tickets: bool = True
+    auto_create_accounts: bool = True
 
 
 class BotChatBody(BaseModel):
@@ -111,6 +113,63 @@ async def list_bots() -> dict[str, Any]:
         raise
 
 
+def _clean_mc_nick(raw: str) -> str:
+    nick_part = raw.strip().split(":", 1)[0].strip()
+    return "".join(c for c in nick_part if c.is_ascii_alphanumeric() or c == "_")[:16]
+
+
+def _get_or_create_bot_user(
+    session: Session,
+    nick: str,
+    *,
+    auto_create: bool,
+    target_server_id: UUID | None,
+    pw_hash_cache: list[str],
+    raw_password: str | None,
+) -> tuple[User | None, bool]:
+    pa = (
+        session.query(PlayerAccount)
+        .filter(func.lower(PlayerAccount.minecraft_nickname) == nick.lower())
+        .first()
+    )
+    if pa is not None and pa.user is not None:
+        return pa.user, False
+    if not auto_create:
+        return None, False
+
+    if not pw_hash_cache:
+        pw_hash_cache.append(hash_password(raw_password or secrets.token_urlsafe(18)))
+
+    base_login = f"bot_{nick.lower()}"[:32]
+    site_login = base_login
+    if session.query(User.id).filter(User.site_login_normalized == site_login).first() is not None:
+        site_login = f"bot_{nick.lower()[:20]}_{secrets.token_hex(3)}"[:32]
+
+    email = f"{site_login}@bots.void-rp.local"
+    user = User(
+        site_login=site_login,
+        site_login_normalized=site_login.lower(),
+        email=email,
+        email_normalized=email.lower(),
+        password_hash=pw_hash_cache[0],
+        email_verified=True,
+        is_active=True,
+        signup_source="botpool",
+    )
+    account = PlayerAccount(
+        user=user,
+        minecraft_nickname=nick,
+        minecraft_nickname_normalized=nick.lower(),
+        registration_source="botpool",
+        registration_server_id=target_server_id,
+        nickname_locked=True,
+    )
+    session.add(user)
+    session.add(account)
+    session.commit()
+    return user, True
+
+
 @router.post("/spawn", dependencies=[Depends(require_permission("bots.manage"))])
 async def spawn_bots(
     body: SpawnBotsBody,
@@ -118,8 +177,35 @@ async def spawn_bots(
     session: Annotated[Session, Depends(get_db_session)],
 ) -> dict[str, Any]:
     issued_tickets: list[str] = []
+    created_accounts: list[str] = []
     missing_accounts: list[str] = []
-    if body.use_play_tickets and body.nicknames:
+
+    # Resolve target nickname list for both custom and prefix modes
+    proxy_payload = body.model_dump(exclude={"use_play_tickets", "auto_create_accounts"})
+    target_nicks: list[str] = []
+    if body.nicknames:
+        for raw in body.nicknames[:50]:
+            nick = _clean_mc_nick(raw)
+            if len(nick) >= 2:
+                target_nicks.append(nick)
+    elif body.use_play_tickets or body.auto_create_accounts:
+        clean_prefix = "".join(c for c in body.prefix if c.is_ascii_alphanumeric() or c == "_")[:12] or "TestBot_"
+        existing_nicks: set[str] = set()
+        try:
+            cur = await _proxy_request("GET", "/api/bots")
+            existing_nicks = {str(b.get("nick", "")).lower() for b in cur.get("bots", [])}
+        except HTTPException:
+            pass
+        idx = 1
+        while len(target_nicks) < body.count and idx < 999:
+            cand = f"{clean_prefix}{idx:02d}"
+            idx += 1
+            if cand.lower() not in existing_nicks:
+                target_nicks.append(cand)
+        if target_nicks:
+            proxy_payload["nicknames"] = target_nicks
+
+    if (body.use_play_tickets or body.auto_create_accounts) and target_nicks:
         # Pick server_id matching target port (25570 -> skyblock), falling back to request server
         target_server_id = None
         if body.port == 25570:
@@ -130,32 +216,36 @@ async def spawn_bots(
 
         if target_server_id is not None:
             ticket_svc = PlayTicketService(session, target_server_id)
-            for raw in body.nicknames[:50]:
-                nick = raw.strip().split(":", 1)[0].strip()
-                if len(nick) < 2:
-                    continue
-                pa = (
-                    session.query(PlayerAccount)
-                    .filter(func.lower(PlayerAccount.minecraft_nickname) == nick.lower())
-                    .first()
+            pw_hash_cache: list[str] = []
+            for nick in target_nicks[:50]:
+                user, was_created = _get_or_create_bot_user(
+                    session,
+                    nick,
+                    auto_create=body.auto_create_accounts,
+                    target_server_id=target_server_id,
+                    pw_hash_cache=pw_hash_cache,
+                    raw_password=body.login_password,
                 )
-                user = pa.user if pa is not None else None
+                if was_created:
+                    created_accounts.append(nick)
                 if user is None:
                     missing_accounts.append(nick)
                     continue
-                try:
-                    ticket_svc.issue_for_user(
-                        user=user,
-                        launcher_version="botpool-1.0",
-                        launcher_platform="linux",
-                        issued_ip="127.0.0.1",
-                    )
-                    issued_tickets.append(nick)
-                except PlayTicketValidationError:
-                    missing_accounts.append(nick)
+                if body.use_play_tickets:
+                    try:
+                        ticket_svc.issue_for_user(
+                            user=user,
+                            launcher_version="botpool-1.0",
+                            launcher_platform="linux",
+                            issued_ip="127.0.0.1",
+                        )
+                        issued_tickets.append(nick)
+                    except PlayTicketValidationError:
+                        missing_accounts.append(nick)
 
-    res = await _proxy_request("POST", "/api/bots/spawn", body.model_dump(exclude={"use_play_tickets"}))
+    res = await _proxy_request("POST", "/api/bots/spawn", proxy_payload)
     res["tickets_issued"] = issued_tickets
+    res["created_accounts"] = created_accounts
     res["missing_accounts"] = missing_accounts
     return res
 
