@@ -29,7 +29,12 @@ from apps.api.app.dependencies.admin import request_server_id, require_permissio
 from apps.api.app.models.game_server import GameServer
 from apps.api.app.models.player_account import PlayerAccount
 from apps.api.app.models.user import User
-from apps.api.app.services.consent_service import ConsentService
+from apps.api.app.services.bot_scheduler import (
+    BotScheduleConfig,
+    bot_scheduler,
+    clean_mc_nick as _clean_mc_nick,
+    get_or_create_bot_user as _get_or_create_bot_user,
+)
 from apps.api.app.services.play_ticket_service import PlayTicketService, PlayTicketValidationError
 
 router = APIRouter(prefix="/admin/bots", tags=["admin-bots"])
@@ -115,80 +120,15 @@ async def list_bots() -> dict[str, Any]:
         raise
 
 
-def _clean_mc_nick(raw: str) -> str:
-    nick_part = raw.strip().split(":", 1)[0].strip()
-    return "".join(c for c in nick_part if (c.isascii() and c.isalnum()) or c == "_")[:16]
+@router.get("/schedule", dependencies=[Depends(require_permission("bots.view"))])
+async def get_bot_schedule() -> dict[str, Any]:
+    return bot_scheduler.get_snapshot()
 
 
-def _ensure_bot_consents(session: Session, user: User) -> None:
-    """Auto-accept legal consents for botpool accounts so VoidRpAuth skips pre-join dialogs."""
-    svc = ConsentService(session)
-    st = svc.status(user.id)
-    changed = False
-    for doc in st["missing"]:
-        svc.record(user.id, doc, granted=True, source="botpool", ip="127.0.0.1")
-        changed = True
-    if not st["distribution_answered"]:
-        svc.record(user.id, DOC_DISTRIBUTION, granted=False, source="botpool", options={}, ip="127.0.0.1")
-        changed = True
-    if changed:
-        session.commit()
-
-
-def _get_or_create_bot_user(
-    session: Session,
-    nick: str,
-    *,
-    auto_create: bool,
-    target_server_id: UUID | None,
-    pw_hash_cache: list[str],
-    raw_password: str | None,
-) -> tuple[User | None, bool]:
-    pa = (
-        session.query(PlayerAccount)
-        .filter(func.lower(PlayerAccount.minecraft_nickname) == nick.lower())
-        .first()
-    )
-    if pa is not None and pa.user is not None:
-        if pa.user.signup_source == "botpool":
-            _ensure_bot_consents(session, pa.user)
-        return pa.user, False
-    if not auto_create:
-        return None, False
-
-    if not pw_hash_cache:
-        pw_hash_cache.append(hash_password(raw_password or secrets.token_urlsafe(18)))
-
-    base_login = f"bot_{nick.lower()}"[:32]
-    site_login = base_login
-    if session.query(User.id).filter(User.site_login_normalized == site_login).first() is not None:
-        site_login = f"bot_{nick.lower()[:20]}_{secrets.token_hex(3)}"[:32]
-
-    email = f"{site_login}@bots.void-rp.local"
-    user = User(
-        site_login=site_login,
-        site_login_normalized=site_login.lower(),
-        email=email,
-        email_normalized=email.lower(),
-        password_hash=pw_hash_cache[0],
-        email_verified=True,
-        is_active=True,
-        signup_source="botpool",
-    )
-    account = PlayerAccount(
-        user=user,
-        minecraft_nickname=nick,
-        minecraft_nickname_normalized=nick.lower(),
-        registration_source="botpool",
-        registration_server_id=target_server_id,
-        nickname_locked=True,
-    )
-    session.add(user)
-    session.add(account)
-    session.flush()
-    _ensure_bot_consents(session, user)
-    session.commit()
-    return user, True
+@router.put("/schedule", dependencies=[Depends(require_permission("bots.manage"))])
+async def update_bot_schedule(body: BotScheduleConfig) -> dict[str, Any]:
+    bot_scheduler.update_config(body)
+    return bot_scheduler.get_snapshot()
 
 
 @router.post("/spawn", dependencies=[Depends(require_permission("bots.manage"))])

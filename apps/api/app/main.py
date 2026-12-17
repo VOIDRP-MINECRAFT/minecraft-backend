@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -19,10 +20,20 @@ def create_app() -> FastAPI:
 
     os.makedirs(settings.media_storage_root, exist_ok=True)
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        from apps.api.app.services.bot_scheduler import bot_scheduler
+        bot_scheduler.start()
+        try:
+            yield
+        finally:
+            await bot_scheduler.stop()
+
     app = FastAPI(
         title=settings.app_name,
         debug=settings.debug,
         version="0.2.0",
+        lifespan=lifespan,
     )
 
     # Every POST/PUT/PATCH/DELETE under /api/v1/admin/ ends up in the audit log.
