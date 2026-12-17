@@ -88,6 +88,7 @@ class SpawnBotsBody(BaseModel):
     jitter: bool = True
     use_play_tickets: bool = True
     auto_create_accounts: bool = True
+    auto_island: bool = True
 
 
 class BotChatBody(BaseModel):
@@ -142,7 +143,9 @@ async def spawn_bots(
     missing_accounts: list[str] = []
 
     # Resolve target nickname list for both custom and prefix modes
-    proxy_payload = body.model_dump(exclude={"use_play_tickets", "auto_create_accounts"})
+    proxy_payload = body.model_dump(exclude={"use_play_tickets", "auto_create_accounts", "auto_island"})
+    if body.auto_island and body.port == 25570 and not proxy_payload.get("auto_command"):
+        proxy_payload["auto_command"] = "/is create oneblock;/is home"
     target_nicks: list[str] = []
     if body.nicknames:
         for raw in body.nicknames[:50]:

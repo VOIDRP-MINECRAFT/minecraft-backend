@@ -142,6 +142,7 @@ class BotScheduleConfig(BaseModel):
     jitter: bool = True
     use_play_tickets: bool = True
     auto_create_accounts: bool = True
+    auto_island: bool = True
 
     @field_validator("peak_time", "trough_time")
     @classmethod
@@ -419,13 +420,16 @@ class BotScheduler:
                     return
                 chosen = random.sample(available, k=min(step, len(available)))
                 await asyncio.to_thread(self._prepare_accounts_and_tickets, chosen)
-                spawn_payload = {
+                spawn_payload: dict[str, Any] = {
                     "nicknames": chosen,
                     "host": self.config.host,
                     "port": self.config.port,
                     "delay_ms": random.randint(450, 1400),
                     "jitter": self.config.jitter,
                 }
+                if self.config.auto_island and self.config.port == 25570:
+                    mode = "oneblock" if random.random() < 0.7 else "classic"
+                    spawn_payload["auto_command"] = f"/is create {mode};/is home"
                 s_resp = await client.post(f"{base}/api/bots/spawn", json=spawn_payload, headers=headers)
                 if s_resp.status_code < 400:
                     self._record_event(f"+ Зашли: {', '.join(chosen)} (цель {target})")
