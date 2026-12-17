@@ -1,13 +1,12 @@
-"""Per-server DeepSeek AI Brain for Minecraft bots (OpenAI-compatible Tool Calling).
+"""Per-server DeepSeek AI Brain for headless native Minecraft bots.
 
-Architecture:
-- "Brain" (this module): stores per-server AI config & encrypted/0600 API key,
-  enforces strict RPM and daily token budgets, listens to live server chat from
-  voidrp-botpool, and dispatches structured tool calls (`send_chat`, `run_command`,
-  `noop`, plus future survival primitives `move_to`, `mine_block`, `craft_item`).
-- "Body": currently routes chat/commands to `voidrp-botpool` (lightweight Rust pool);
-  structured `BotBodyAdapter` allows plugging in a full physics/pathfinding survival
-  worker (e.g. Rust `azalea`) later without rewriting the AI layer.
+Connects DeepSeek Tool Calling directly to the native Rust gameplay engine
+(`voidrp-botpool`), giving bots real awareness of their island progress,
+economy balance, upgrades, HP/food, combat state, and enabling them to:
+- Respond naturally to real players (100% priority on direct/fuzzy nick mentions),
+- Hold occasional 2-bot natural mini-dialogues without infinite loops,
+- Execute real native Minecraft gameplay actions (`claim_quests`, `upgrade_island`,
+  `sell_resources`, `visit_island`, `go_spawn`, `go_home`, `run_command`, `send_chat`).
 """
 from __future__ import annotations
 
@@ -16,6 +15,7 @@ import json
 import logging
 import os
 import random
+import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -39,15 +39,25 @@ AI_USAGE_FILE = DATA_DIR / "bot_ai_usage.json"
 SKYBLOCK_DATA_DIR = Path("/mnt/ssd/skyblock/plugins/VoidRpSkyblock")
 
 DEFAULT_SYSTEM_PROMPT = (
-    "Ты обычный русскоязычный игрок в чате Minecraft-сервера VoidRP (SkyBlock / OneBlock). "
-    "Знаешь сервер: есть OneBlock (8 фаз биомов) и классический SkyBlock, магазин /shop, автопродажа /sellall, "
-    "баланс /bal, аукцион /ah, квесты /quests, апгрейды /is upgrade, топ /is top, спавн /spawn, ивенты Счастливый час и Небесный сундук. "
-    "КАК ПИСАТЬ (ОЧЕНЬ ВАЖНО): пиши максимально по-человечески, коротко (3-12 слов), непринуждённо, как живой игрок в чате — "
-    "часто со строчной буквы, без канцелярита, без лишних восклицательных знаков. "
-    "ЗАПРЕЩЕНО: начинать с «Всем привет!», писать «разбираюсь что к чему», отчитываться сухими цифрами вроде «пока 0 блоков сломано» или «баланс 0» без прямого вопроса, "
-    "выдумывать фермы/богатства которых у тебя нет, или упоминать ИИ/бота. "
-    "Примеры нормального стиля: «ку», «кто в курсе че лучше продавать в начале», «норм сервер кстати», «подскажите команду магаза», «копаю потихоньку». "
-    "Если отвечать не нужно — вызывай noop."
+    "Ты живой русскоязычный игрок на Minecraft-сервере VoidRP (SkyBlock / OneBlock 26.4). "
+    "Ты реально играешь: копаешь свой OneBlock, отбиваешься от мобов, продаёшь ресурсы (/sellall), "
+    "забираешь награды в /quests, качаешь остров в /is upgrade и можешь ходить в гости (/is visit <ник>) или на /spawn. "
+    "КАК ОБЩАТЬСЯ: пиши максимально естественно, как обычный СНГ-игрок в чате Minecraft — коротко (3-13 слов), "
+    "часто со строчной буквы, разговорно, иногда с лёгким юмором или игровым сленгом, без точки в конце и без канцелярита. "
+    "СТРОГО ЗАПРЕЩЕНО: начинать с «Всем привет!», писать шаблоны «разбираюсь что к чему», сухо отчитываться цифрами "
+    "(«0 блоков сломано», «баланс 0») если об этом прямо не спросили, выдумывать постройки/богатства которых нет в твоём контексте, "
+    "или намекать что ты ИИ/бот. "
+    "Если игрок зовёт в гости или просит глянуть его остров — можешь вызвать visit_island и коротко ответить в чат. "
+    "Если пора забрать квесты, продать ресы или прокачать остров (когда хватает монет от 1000+) — смело вызывай нужный инструмент. "
+    "Если реплика не требует ответа — вызывай noop."
+)
+
+PERSONAS = (
+    "Характер: спокойный чилловый фармер, пишет лаконично и по делу, почти всегда со строчной буквы.",
+    "Характер: дружелюбный игрок, охотно подсказывает команды (/sellall, /quests, /is upgrade, /shop) и поддерживает разговор.",
+    "Характер: азартный торговец и любитель экономики, интересуется заработком монет, апгрейдами острова и /is top.",
+    "Характер: живой разговорчивый геймер с лёгким ироничным юмором и современным сленгом (норм, имба, жиза, го).",
+    "Характер: любознательный игрок, иногда советуется с чатом что качать первым в /is upgrade и ходит смотреть чужие острова.",
 )
 
 SAFE_COMMAND_PREFIXES = (
@@ -60,19 +70,18 @@ SAFE_COMMAND_PREFIXES = (
     "/spawn",
 )
 
-# Active tools for the lightweight Rust body (chat + safe commands)
-LIGHT_TOOLS: list[dict[str, Any]] = [
+GAMEPLAY_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
             "name": "send_chat",
-            "description": "Отправить короткое естественное сообщение в общий чат Minecraft от лица игрока.",
+            "description": "Написать короткое живое сообщение в общий чат Minecraft (3-14 слов, без переносов строк).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "message": {
                         "type": "string",
-                        "description": "Текст сообщения (до 120 символов, без переносов строк).",
+                        "description": "Текст сообщения игрока в чат (до 120 символов).",
                     }
                 },
                 "required": ["message"],
@@ -82,15 +91,75 @@ LIGHT_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "run_command",
-            "description": "Выполнить безопасную игровую команду SkyBlock (/is home, /is level, /bal, /quests, /sellall, /spawn).",
+            "name": "claim_quests",
+            "description": "Открыть /quests и забрать награды за выполненные ежедневные задания и вехи.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "upgrade_island",
+            "description": "Открыть меню /is upgrade и купить улучшение острова (имеет смысл при балансе от 1000+ монет).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": {
+                    "focus": {
                         "type": "string",
-                        "description": "Команда, начинающаяся с /",
+                        "enum": ["ores", "border", "trade", "aura", "magnet", "growth", "quests"],
+                        "description": "Какое улучшение качать: ores (руды 1200+), border (границы 1000+), trade (доход 2500+), aura (бафы 3000+), magnet (магнит 5000+), growth (фермы 1000+), quests (квесты 2000+).",
                     }
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "sell_resources",
+            "description": "Продать добытые блоки и ресурсы через /sellall.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "visit_island",
+            "description": "Телепортироваться в гости на открытый остров другого игрока (/is visit <ник>) на 45 секунд.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_nick": {"type": "string", "description": "Никнейм игрока, к которому идём на остров."}
+                },
+                "required": ["target_nick"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "go_spawn",
+            "description": "Телепортироваться на /spawn на 30 секунд (например, проверить Небесный сундук или осмотреться).",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "go_home",
+            "description": "Вернуться на свой остров (/is home).",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": "Выполнить безопасную команду (/is level, /is top, /bal).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Команда с /"}
                 },
                 "required": ["command"],
             },
@@ -100,7 +169,7 @@ LIGHT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "noop",
-            "description": "Промолчать и ничего не делать, если сообщение не требует реакции.",
+            "description": "Ничего не писать и не делать, если реплика не требует реакции.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -111,14 +180,12 @@ LIGHT_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
-# Reserved tool schema for the future full-survival physics body (azalea / pathfinder)
+ACTIVE_TOOL_NAMES = [t["function"]["name"] for t in GAMEPLAY_TOOLS]
 SURVIVAL_TOOLS_SPEC: list[str] = [
-    "move_to(x, y, z)",
-    "mine_block(x, y, z)",
-    "place_block(x, y, z, item)",
-    "craft_item(recipe, count)",
-    "eat_food()",
-    "attack_nearest(mob_type)",
+    "combat_melee (авто-бой с мобами в Rust)",
+    "oneblock_mine (авто-копание с анимацией руки)",
+    "gui_clicker (/quests и /is upgrade)",
+    "visit_island / go_spawn",
 ]
 
 
@@ -127,15 +194,15 @@ class BotAiConfig(BaseModel):
     api_base: str = Field(default="https://api.deepseek.com/v1", max_length=160)
     model: str = Field(default="deepseek-flash", max_length=64)
     budget_usd: float = Field(default=2.0, ge=0.1, le=1000.0)
-    max_ai_bots: int = Field(default=3, ge=1, le=50)
+    max_ai_bots: int = Field(default=5, ge=1, le=50)
     max_rpm: int = Field(default=6, ge=1, le=60)
-    daily_token_limit: int = Field(default=150000, ge=1000, le=10_000_000)
-    reply_chance: float = Field(default=0.45, ge=0.05, le=1.0)
+    daily_token_limit: int = Field(default=200000, ge=1000, le=10_000_000)
+    reply_chance: float = Field(default=0.55, ge=0.05, le=1.0)
     min_cooldown_sec: int = Field(default=25, ge=5, le=600)
-    system_prompt: str = Field(default=DEFAULT_SYSTEM_PROMPT, max_length=2000)
+    system_prompt: str = Field(default=DEFAULT_SYSTEM_PROMPT, max_length=2500)
     allow_chat: bool = True
     allow_commands: bool = True
-    survival_body_mode: str = Field(default="light", max_length=32)  # "light" | "full_survival"
+    survival_body_mode: str = Field(default="native_headless", max_length=32)
 
 
 class BotAiUpdateBody(BotAiConfig):
@@ -158,15 +225,57 @@ def _mask_key(key: str | None) -> str:
     return f"{k[:4]}••••{k[-4:]}"
 
 
+def _persona_for_nick(nick: str) -> str:
+    h = sum(ord(c) * 31 for c in nick.lower())
+    return PERSONAS[h % len(PERSONAS)]
+
+
+def _alpha_core(s: str) -> str:
+    # Map common l33t digits (3->z/e, 0->o, 1->i, 4->a, 7->t) so "ZaBuBaKa" matches "3aBuBaKa"
+    mapped = s.lower().translate(str.maketrans({"0": "o", "1": "i", "4": "a", "7": "t"}))
+    return re.sub(r"[^a-z]", "", mapped)
+
+
+def _extract_chat_sender(text: str) -> tuple[str | None, str]:
+    """Parse '<✔ mironoouv> привет' or '<mironoouv> привет' -> ('mironoouv', 'привет')."""
+    m = re.match(r"^\s*<([^>]{1,32})>\s*(.*)$", text)
+    if not m:
+        return None, text
+    raw_sender = m.group(1).replace("✔", "").strip()
+    parts = raw_sender.split()
+    nick = parts[-1].strip() if parts else raw_sender
+    return (nick or None), m.group(2).strip()
+
+
+def _find_mentioned_bot(bots: list[dict[str, Any]], content: str) -> dict[str, Any] | None:
+    low = content.lower()
+    words_alpha = [_alpha_core(w) for w in re.split(r"\s+", low) if len(w) >= 3]
+    for b in bots:
+        nick = str(b.get("nick") or "")
+        if not nick:
+            continue
+        if nick.lower() in low:
+            return b
+        # Also strip digits entirely for matching e.g. "3aBuBaKa" <-> "zabubaka"
+        core_plain = re.sub(r"[^a-z]", "", nick.lower())
+        core_l33t = _alpha_core(nick)
+        for w in words_alpha:
+            if len(core_plain) >= 4 and core_plain in w:
+                return b
+            if len(core_l33t) >= 4 and core_l33t in w:
+                return b
+    return None
+
+
 _SB_CACHE: tuple[float, dict[str, dict[str, Any]]] = (0.0, {})
 
 
-def _read_skyblock_player_state(nick: str) -> str:
-    """Read real SkyBlock island progress + economy balance from VoidRpSkyblock JSON files (10s cache)."""
+def _read_skyblock_player_state(nick: str, bot_live: dict[str, Any] | None = None) -> str:
+    """Read real SkyBlock island progress, upgrades & balance from VoidRpSkyblock JSON files (8s cache)."""
     global _SB_CACHE
     now = time.monotonic()
     cached_at, by_nick = _SB_CACHE
-    if now - cached_at > 10.0:
+    if now - cached_at > 8.0:
         by_nick = {}
         try:
             eco_path = SKYBLOCK_DATA_DIR / "economy.json"
@@ -178,36 +287,69 @@ def _read_skyblock_player_state(nick: str) -> str:
                     owner = str(isl.get("ownerName") or "").strip()
                     uuid = str(isl.get("ownerUuid") or "").strip()
                     if owner:
+                        upg = isl.get("upgrades") or {}
                         by_nick[owner.lower()] = {
                             "mode": isl.get("mode", "ONEBLOCK"),
                             "blocks_broken": int(isl.get("blocksBroken") or 0),
                             "phase": int(isl.get("phaseIndex") or 0) + 1,
                             "level": int(isl.get("level") or 1),
                             "balance": int(eco.get(uuid, 0)),
+                            "upgrades": upg,
                         }
         except Exception:
             pass
         _SB_CACHE = (now, by_nick)
 
+    live_part = ""
+    if bot_live:
+        hp = bot_live.get("hp", 20.0)
+        act = bot_live.get("activity_state", "mining")
+        act_ru = {
+            "mining": "копаешь блок на своём острове",
+            "combat": "отбиваешься от моба на острове",
+            "quests": "проверяешь задания /quests",
+            "upgrading": "смотришь прокачку /is upgrade",
+            "visiting": "гуляешь в гостях / на спавне",
+            "idle": "стоишь на острове",
+        }.get(str(act), "на острове")
+        live_part = f"Сейчас ты {act_ru} (здоровье {hp}/20). "
+
     info = by_nick.get(nick.lower())
     if not info:
-        return "Этап игрока: только зашёл на сервер (новичок, ничего не нафармил)."
+        return f"{live_part}Этап: только зашёл на сервер, новичок."
+
     b = info["blocks_broken"]
     bal = info["balance"]
-    stage = (
-        "только начал играть, почти ничего ещё не накопал"
-        if b < 10
-        else (f"уже копает потихоньку (фаза {info['phase']}, ~{b} блоков)" if b < 150 else f"уже освоился (фаза {info['phase']}, ур. {info['level']}, ~{b} блоков)")
-    )
-    money = "денег пока нет" if bal < 10 else f"на балансе около {bal} монет"
+    upg = info.get("upgrades") or {}
+    upg_list = []
+    if int(upg.get("oreLevel", 1)) > 1:
+        upg_list.append(f"генератор руд ур.{upg['oreLevel']}")
+    if int(upg.get("borderLevel", 1)) > 1:
+        upg_list.append(f"границы ур.{upg['borderLevel']}")
+    if int(upg.get("tradeLevel", 0)) > 0:
+        upg_list.append(f"торговля ур.{upg['tradeLevel']}")
+    if int(upg.get("auraLevel", 0)) > 0:
+        upg_list.append(f"аура ур.{upg['auraLevel']}")
+    if int(upg.get("magnetLevel", 0)) > 0:
+        upg_list.append(f"магнит ур.{upg['magnetLevel']}")
+    upg_txt = f", прокачано: {', '.join(upg_list)}" if upg_list else ""
+
+    if b < 15:
+        stage = "недавно создал остров и начал копать"
+    elif b < 200:
+        stage = f"уже немного развился (фаза {info['phase']}, выкопано ~{b} блоков{upg_txt})"
+    else:
+        stage = f"уверенно развивается (фаза {info['phase']}, остров {info['level']} ур., выкопано ~{b} блоков{upg_txt})"
+
+    money = "монет пока почти нет" if bal < 25 else f"в кошельке около {bal} монет"
+    hint = " (хватает на прокачку в upgrade_island!)" if bal >= 1000 else ""
     return (
-        f"Контекст игрока ({info['mode']}): {stage}, {money}. "
-        f"(Это только для твоего понимания — НЕ перечисляй эти цифры в чате, если тебя прямо не спросили!)"
+        f"{live_part}Твой контекст ({info['mode']}): {stage}, {money}{hint}. "
+        f"(Не перечисляй сухую статистику цифрами без прямого вопроса!)"
     )
 
 
 def _estimate_cost_usd(model: str, usage: dict[str, Any]) -> float:
-    """Compute exact USD cost from DeepSeek usage (cache hit/miss + output + peak/off-peak)."""
     from datetime import timezone as _tz
     now_utc = datetime.now(_tz.utc)
     is_peak = now_utc.weekday() < 5 and (1 <= now_utc.hour < 4 or 6 <= now_utc.hour < 10)
@@ -217,7 +359,6 @@ def _estimate_cost_usd(model: str, usage: dict[str, Any]) -> float:
     if "pro" in m or "reasoner" in m:
         hit_rate, miss_rate, out_rate = 0.022 * mult, 0.66 * mult, 1.98 * mult
     else:
-        # deepseek-flash / deepseek-chat
         hit_rate, miss_rate, out_rate = 0.003 * mult, 0.15 * mult, 0.60 * mult
 
     prompt_total = int(usage.get("prompt_tokens") or 0)
@@ -229,10 +370,11 @@ def _estimate_cost_usd(model: str, usage: dict[str, Any]) -> float:
 
 @dataclass
 class _AiServerRuntime:
-    chat_history: deque[str] = field(default_factory=lambda: deque(maxlen=15))
-    recent_actions: deque[dict[str, str]] = field(default_factory=lambda: deque(maxlen=20))
+    chat_history: deque[str] = field(default_factory=lambda: deque(maxlen=16))
+    recent_actions: deque[dict[str, str]] = field(default_factory=lambda: deque(maxlen=25))
     req_timestamps: deque[float] = field(default_factory=lambda: deque(maxlen=120))
     last_reply_at: float = 0.0
+    last_speaker: str = ""
     tokens_date: str = field(default_factory=lambda: date.today().isoformat())
     tokens_used_today: int = 0
     requests_today: int = 0
@@ -249,33 +391,6 @@ class BotAiAgent:
         self._rt: dict[str, _AiServerRuntime] = {}
         self._task: asyncio.Task[None] | None = None
         self._proactive_task: asyncio.Task[None] | None = None
-
-    def _load_usage(self) -> dict[str, float]:
-        try:
-            if AI_USAGE_FILE.exists():
-                raw = json.loads(AI_USAGE_FILE.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    return {str(k): float(v) for k, v in raw.items()}
-        except Exception:
-            pass
-        return {}
-
-    def _save_usage(self) -> None:
-        try:
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
-            AI_USAGE_FILE.write_text(json.dumps(self._usage_totals, indent=2), encoding="utf-8")
-        except Exception:
-            pass
-
-    def _record_usage(self, slug: str, model: str, usage: dict[str, Any]) -> None:
-        rt = self._runtime(slug)
-        cost = _estimate_cost_usd(model, usage)
-        rt.tokens_used_today += int(usage.get("total_tokens") or 0)
-        rt.requests_today += 1
-        rt.spent_today_usd += cost
-        rt.spent_total_usd = self._usage_totals.get(slug, 0.0) + cost
-        self._usage_totals[slug] = round(rt.spent_total_usd, 6)
-        self._save_usage()
 
     def _load_configs(self) -> dict[str, BotAiConfig]:
         out: dict[str, BotAiConfig] = {}
@@ -320,6 +435,33 @@ class BotAiAgent:
             os.chmod(AI_SECRETS_FILE, 0o600)
         except Exception as exc:
             logger.error("Failed to save bot_ai_secrets.json: %s", exc)
+
+    def _load_usage(self) -> dict[str, float]:
+        try:
+            if AI_USAGE_FILE.exists():
+                raw = json.loads(AI_USAGE_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return {str(k): float(v) for k, v in raw.items()}
+        except Exception:
+            pass
+        return {}
+
+    def _save_usage(self) -> None:
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            AI_USAGE_FILE.write_text(json.dumps(self._usage_totals, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _record_usage(self, slug: str, model: str, usage: dict[str, Any]) -> None:
+        rt = self._runtime(slug)
+        cost = _estimate_cost_usd(model, usage)
+        rt.tokens_used_today += int(usage.get("total_tokens") or 0)
+        rt.requests_today += 1
+        rt.spent_today_usd += cost
+        rt.spent_total_usd = self._usage_totals.get(slug, 0.0) + cost
+        self._usage_totals[slug] = round(rt.spent_total_usd, 6)
+        self._save_usage()
 
     def get_config(self, server_slug: str) -> BotAiConfig:
         slug = (server_slug or "skyblock").strip().lower()
@@ -386,9 +528,9 @@ class BotAiAgent:
                 "recent_actions": list(rt.recent_actions),
             },
             "capabilities": {
-                "active_tools": ["send_chat", "run_command", "noop"],
+                "active_tools": ACTIVE_TOOL_NAMES,
                 "planned_survival_tools": SURVIVAL_TOOLS_SPEC,
-                "survival_body_ready": False,
+                "survival_body_ready": True,
             },
         }
 
@@ -399,7 +541,7 @@ class BotAiAgent:
         if not api_key:
             return {"ok": False, "detail": "Не указан DeepSeek API ключ."}
         api_base = ((body.api_base or cfg.api_base).strip() or "https://api.deepseek.com/v1").rstrip("/")
-        model = (body.model or cfg.model).strip() or "deepseek-chat"
+        model = (body.model or cfg.model).strip() or "deepseek-flash"
 
         t0 = time.monotonic()
         try:
@@ -459,12 +601,129 @@ class BotAiAgent:
     def _botpool_base(self) -> str:
         return get_settings().botpool_url.rstrip("/")
 
+    def _within_budget(self, slug: str, cfg: BotAiConfig) -> bool:
+        rt = self._runtime(slug)
+        now = time.monotonic()
+        if rt.tokens_used_today >= cfg.daily_token_limit:
+            return False
+        if rt.spent_total_usd >= cfg.budget_usd:
+            return False
+        while rt.req_timestamps and now - rt.req_timestamps[0] > 60.0:
+            rt.req_timestamps.popleft()
+        return len(rt.req_timestamps) < cfg.max_rpm
+
+    async def _fetch_online_bots(self, slug: str) -> list[dict[str, Any]]:
+        base = self._botpool_base()
+        headers = self._botpool_headers()
+        try:
+            async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
+                b_resp = await client.get(f"{base}/api/bots", params={"server_slug": slug}, headers=headers)
+                if b_resp.status_code >= 400:
+                    return []
+                return [b for b in (b_resp.json().get("bots") or []) if b.get("status") == "online"]
+        except Exception:
+            return []
+
+    async def _execute_tool_calls(
+        self,
+        slug: str,
+        cfg: BotAiConfig,
+        speaker_nick: str,
+        tool_calls: list[dict[str, Any]],
+        *,
+        typing_delay: tuple[float, float] = (1.6, 3.8),
+    ) -> str | None:
+        """Execute one or more gameplay & chat tool calls returned by DeepSeek. Returns sent chat message if any."""
+        base = self._botpool_base()
+        headers = self._botpool_headers()
+        sent_chat: str | None = None
+
+        async with httpx.AsyncClient(timeout=6.0, trust_env=False) as client:
+            for call in tool_calls[:3]:
+                fn = (call.get("function") or {}).get("name", "")
+                raw_args = (call.get("function") or {}).get("arguments") or "{}"
+                try:
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                except ValueError:
+                    args = {}
+
+                if fn == "noop":
+                    continue
+                if fn == "send_chat" and cfg.allow_chat:
+                    reply_msg = str(args.get("message") or "").replace("\n", " ").strip().strip('"«»')[:120]
+                    if reply_msg and not reply_msg.startswith("/"):
+                        await asyncio.sleep(random.uniform(*typing_delay))
+                        await client.post(
+                            f"{base}/api/bots/{speaker_nick}/chat",
+                            json={"message": reply_msg},
+                            headers=headers,
+                        )
+                        sent_chat = reply_msg
+                        self._runtime(slug).last_speaker = speaker_nick
+                        self._log_action(slug, f"[{speaker_nick}] чат: {reply_msg}")
+                elif fn in ("claim_quests", "sell_resources", "go_spawn", "go_home") and cfg.allow_commands:
+                    act_map = {
+                        "claim_quests": "claim_quests",
+                        "sell_resources": "sell_all",
+                        "go_spawn": "go_spawn",
+                        "go_home": "go_home",
+                    }
+                    await client.post(
+                        f"{base}/api/bots/{speaker_nick}/action",
+                        json={"kind": act_map[fn]},
+                        headers=headers,
+                    )
+                    self._log_action(slug, f"[{speaker_nick}] действие: {fn}")
+                elif fn == "upgrade_island" and cfg.allow_commands:
+                    focus = str(args.get("focus") or "").strip().lower() or None
+                    await client.post(
+                        f"{base}/api/bots/{speaker_nick}/action",
+                        json={"kind": "upgrade_island", "arg": focus},
+                        headers=headers,
+                    )
+                    self._log_action(slug, f"[{speaker_nick}] прокачка острова ({focus or 'авто'})")
+                elif fn == "visit_island" and cfg.allow_commands:
+                    target_nick = str(args.get("target_nick") or "").strip()
+                    if target_nick and target_nick.lower() != speaker_nick.lower():
+                        await client.post(
+                            f"{base}/api/bots/{speaker_nick}/action",
+                            json={"kind": "visit_island", "arg": target_nick},
+                            headers=headers,
+                        )
+                        self._log_action(slug, f"[{speaker_nick}] в гости к {target_nick}")
+                elif fn == "run_command" and cfg.allow_commands:
+                    cmd = str(args.get("command") or "").strip()
+                    if any(cmd.lower().startswith(p) for p in SAFE_COMMAND_PREFIXES):
+                        await client.post(
+                            f"{base}/api/bots/{speaker_nick}/chat",
+                            json={"message": cmd},
+                            headers=headers,
+                        )
+                        self._log_action(slug, f"[{speaker_nick}] команда: {cmd}")
+        return sent_chat
+
     async def _handle_chat_event(self, ev: dict[str, Any]) -> None:
         if ev.get("kind") != "chat":
             return
         slug = str(ev.get("server_slug") or "skyblock").strip().lower()
         text = str(ev.get("text") or "").strip()
         if not text or len(text) < 2:
+            return
+
+        low = text.lower()
+        # Ignore repetitive routine local notifications so chat history stays clean
+        if any(
+            s in low
+            for s in (
+                "добро пожаловать",
+                "вход выполнен",
+                "телепортация на остров",
+                "остров oneblock создан",
+                "у вас уже есть остров",
+                "ваш баланс skyblock",
+                "ничего для продажи",
+            )
+        ):
             return
 
         rt = self._runtime(slug)
@@ -474,48 +733,54 @@ class BotAiAgent:
         if not cfg.enabled or (not cfg.allow_chat and not cfg.allow_commands):
             return
         api_key = self.get_api_key(slug)
-        if not api_key:
+        if not api_key or not self._within_budget(slug, cfg):
             return
 
-        # Rate limits & budget checks
-        now = time.monotonic()
-        if now - rt.last_reply_at < cfg.min_cooldown_sec:
-            return
-        if rt.tokens_used_today >= cfg.daily_token_limit:
-            return
-        while rt.req_timestamps and now - rt.req_timestamps[0] > 60.0:
-            rt.req_timestamps.popleft()
-        if len(rt.req_timestamps) >= cfg.max_rpm:
-            return
-
-        # Skip obvious system banners / join notices
-        low = text.lower()
-        if any(s in low for s in ("добро пожаловать", "вход выполнен", "телепортация на остров", "остров oneblock создан", "у вас уже есть остров")):
-            return
-        if random.random() > cfg.reply_chance:
-            return
-
-        # Fetch active bots for this server to pick an AI speaker and avoid self-replies
-        base = self._botpool_base()
-        headers = self._botpool_headers()
-        try:
-            async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
-                b_resp = await client.get(f"{base}/api/bots", params={"server_slug": slug}, headers=headers)
-                if b_resp.status_code >= 400:
-                    return
-                bots = [b for b in (b_resp.json().get("bots") or []) if b.get("status") == "online"]
-        except Exception:
-            return
+        bots = await self._fetch_online_bots(slug)
         if not bots:
             return
 
-        # Avoid replying to our own bot messages
-        bot_nicks_low = {str(b.get("nick", "")).lower() for b in bots}
-        if any(f"<{n}>" in low or f" {n}>" in low or low.startswith(f"[{n}]") for n in bot_nicks_low if n):
+        bot_nicks_low = {str(b.get("nick", "")).lower() for b in bots if b.get("nick")}
+        sender_nick, clean_msg = _extract_chat_sender(text)
+
+        # Skip messages sent by our own bots (bot-to-bot follow-ups are scheduled explicitly)
+        if sender_nick and sender_nick.lower() in bot_nicks_low:
+            return
+        if any(low.startswith(f"[{n}]") for n in bot_nicks_low):
             return
 
-        ai_pool = bots[: max(1, cfg.max_ai_bots)]
-        speaker = random.choice(ai_pool)
+        is_server_event = sender_nick is None and any(k in low for k in ("небесный сундук", "счастливый час"))
+        is_human_player = sender_nick is not None and sender_nick.lower() not in bot_nicks_low
+
+        if not is_human_player and not is_server_event:
+            return
+
+        mentioned_bot = _find_mentioned_bot(bots, clean_msg) if is_human_player else None
+        now = time.monotonic()
+
+        # Cooldown & response probability: real players get fast, reliable responses!
+        if mentioned_bot is not None:
+            eff_cooldown = 4.0
+            eff_chance = 1.0
+        elif is_human_player:
+            eff_cooldown = min(float(cfg.min_cooldown_sec), 7.5)
+            eff_chance = 1.0 if "?" in clean_msg else max(cfg.reply_chance, 0.88)
+        else:
+            eff_cooldown = float(cfg.min_cooldown_sec)
+            eff_chance = cfg.reply_chance
+
+        if now - rt.last_reply_at < eff_cooldown:
+            return
+        if random.random() > eff_chance:
+            return
+
+        if mentioned_bot is not None:
+            speaker = mentioned_bot
+        else:
+            ai_pool = bots[: max(1, cfg.max_ai_bots)]
+            non_last = [b for b in ai_pool if str(b.get("nick", "")) != rt.last_speaker]
+            speaker = random.choice(non_last or ai_pool)
+
         speaker_nick = str(speaker.get("nick", ""))
         if not speaker_nick:
             return
@@ -524,15 +789,47 @@ class BotAiAgent:
         rt.req_timestamps.append(now)
 
         history_text = "\n".join(list(rt.chat_history)[-10:])
-        progress_card = _read_skyblock_player_state(speaker_nick) if slug == "skyblock" else ""
-        user_prompt = (
-            f"Твой ник: {speaker_nick}. Сервер: {slug}.\n"
-            f"{progress_card}\n\n"
-            f"Последние сообщения в чате:\n{history_text}\n\n"
-            f"Реши, стоит ли ответить или выполнить команду. Отвечай честно по своему реальному прогрессу. "
-            f"Если отвечать не нужно — вызови noop."
+        progress_card = _read_skyblock_player_state(speaker_nick, speaker) if slug == "skyblock" else ""
+        persona = _persona_for_nick(speaker_nick)
+        mention_note = (
+            f"Игрок {sender_nick} обратился к тебе ({speaker_nick}): «{clean_msg}». Обязательно ответь ему естественно!"
+            if mentioned_bot is not None
+            else (
+                f"На сервере начался ивент: «{text}». Можешь отреагировать (например сходить на /spawn за сундуком или продать ресы в x2) и написать короткую реплику."
+                if is_server_event
+                else f"Игрок {sender_nick} написал в чат: «{clean_msg}». Ответь по-человечески (или выполни действие, например visit_island если зовут в гости)."
+            )
         )
 
+        user_prompt = (
+            f"Твой ник: {speaker_nick}. {persona}\n"
+            f"{progress_card}\n\n"
+            f"Последние сообщения чата:\n{history_text}\n\n"
+            f"{mention_note}"
+        )
+
+        await self._call_deepseek_and_act(
+            slug,
+            cfg,
+            api_key,
+            speaker_nick,
+            user_prompt,
+            tool_choice="auto",
+            typing_delay=(1.5, 3.4) if is_human_player else (2.0, 4.5),
+        )
+
+    async def _call_deepseek_and_act(
+        self,
+        slug: str,
+        cfg: BotAiConfig,
+        api_key: str,
+        speaker_nick: str,
+        user_prompt: str,
+        *,
+        tool_choice: Any = "auto",
+        typing_delay: tuple[float, float] = (1.8, 4.0),
+    ) -> str | None:
+        rt = self._runtime(slug)
         api_base = cfg.api_base.rstrip("/")
         try:
             async with httpx.AsyncClient(timeout=20.0) as client:
@@ -545,15 +842,15 @@ class BotAiAgent:
                             {"role": "system", "content": cfg.system_prompt},
                             {"role": "user", "content": user_prompt},
                         ],
-                        "tools": LIGHT_TOOLS,
-                        "tool_choice": "auto",
-                        "max_tokens": 120,
-                        "temperature": 0.85,
+                        "tools": GAMEPLAY_TOOLS,
+                        "tool_choice": tool_choice,
+                        "max_tokens": 140,
+                        "temperature": 0.9,
                     },
                 )
             if resp.status_code >= 400:
                 rt.last_error = f"DeepSeek HTTP {resp.status_code}"
-                return
+                return None
             data = resp.json()
             usage = data.get("usage") or {}
             self._record_usage(slug, cfg.model, usage)
@@ -562,72 +859,70 @@ class BotAiAgent:
             msg = (data.get("choices") or [{}])[0].get("message") or {}
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
-                return
-
-            call = tool_calls[0]
-            fn = (call.get("function") or {}).get("name", "")
-            raw_args = (call.get("function") or {}).get("arguments") or "{}"
-            try:
-                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-            except ValueError:
-                args = {}
-
-            if fn == "send_chat" and cfg.allow_chat:
-                reply_msg = str(args.get("message") or "").replace("\n", " ").strip()[:120]
-                if reply_msg and not reply_msg.startswith("/"):
-                    await asyncio.sleep(random.uniform(1.8, 4.2))
-                    async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
-                        await client.post(
-                            f"{base}/api/bots/{speaker_nick}/chat",
-                            json={"message": reply_msg},
-                            headers=headers,
-                        )
-                    self._log_action(slug, f"[{speaker_nick}] чат: {reply_msg}")
-            elif fn == "run_command" and cfg.allow_commands:
-                cmd = str(args.get("command") or "").strip()
-                if any(cmd.lower().startswith(p) for p in SAFE_COMMAND_PREFIXES):
-                    await asyncio.sleep(random.uniform(1.0, 2.5))
-                    async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
-                        await client.post(
-                            f"{base}/api/bots/{speaker_nick}/chat",
-                            json={"message": cmd},
-                            headers=headers,
-                        )
-                    self._log_action(slug, f"[{speaker_nick}] команда: {cmd}")
+                return None
+            return await self._execute_tool_calls(slug, cfg, speaker_nick, tool_calls, typing_delay=typing_delay)
         except Exception as exc:
             rt.last_error = f"{exc.__class__.__name__}: {exc}"
+            return None
 
-    async def _proactive_tick_server(self, slug: str, cfg: BotAiConfig) -> None:
+    async def _bot_followup_reply(self, slug: str, first_nick: str, first_msg: str) -> None:
+        """Single-step natural bot-to-bot reply (chain_depth=1, never loops)."""
+        await asyncio.sleep(random.uniform(7.5, 16.5))
+        cfg = self.get_config(slug)
         if not cfg.enabled or not cfg.allow_chat:
             return
         api_key = self.get_api_key(slug)
-        if not api_key:
-            return
-        rt = self._runtime(slug)
-        now = time.monotonic()
-        if now - rt.last_reply_at < max(cfg.min_cooldown_sec, 120):
-            return
-        if rt.tokens_used_today >= cfg.daily_token_limit:
-            return
-        while rt.req_timestamps and now - rt.req_timestamps[0] > 60.0:
-            rt.req_timestamps.popleft()
-        if len(rt.req_timestamps) >= cfg.max_rpm:
+        if not api_key or not self._within_budget(slug, cfg):
             return
 
-        base = self._botpool_base()
-        headers = self._botpool_headers()
-        try:
-            async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
-                b_resp = await client.get(f"{base}/api/bots", params={"server_slug": slug}, headers=headers)
-                if b_resp.status_code >= 400:
-                    return
-                bots = [b for b in (b_resp.json().get("bots") or []) if b.get("status") == "online"]
-        except Exception:
+        bots = await self._fetch_online_bots(slug)
+        candidates = [b for b in bots[: max(2, cfg.max_ai_bots)] if str(b.get("nick", "")) != first_nick]
+        if not candidates:
             return
+
+        responder = random.choice(candidates)
+        resp_nick = str(responder.get("nick", ""))
+        if not resp_nick:
+            return
+
+        rt = self._runtime(slug)
+        now = time.monotonic()
+        rt.last_reply_at = now
+        rt.req_timestamps.append(now)
+
+        progress_card = _read_skyblock_player_state(resp_nick, responder) if slug == "skyblock" else ""
+        persona = _persona_for_nick(resp_nick)
+        history_text = "\n".join(list(rt.chat_history)[-8:])
+        user_prompt = (
+            f"Твой ник: {resp_nick}. {persona}\n"
+            f"{progress_card}\n\n"
+            f"Последние сообщения чата:\n{history_text}\n\n"
+            f"Игрок {first_nick} только что написал в чат: «{first_msg}». "
+            f"Коротко и живо ответь ему одной фразой (send_chat, 3-11 слов), либо вызови noop если добавить нечего."
+        )
+        await self._call_deepseek_and_act(
+            slug, cfg, api_key, resp_nick, user_prompt, tool_choice="auto", typing_delay=(1.5, 3.2)
+        )
+
+    async def _proactive_tick_server(self, slug: str, cfg: BotAiConfig) -> None:
+        if not cfg.enabled or (not cfg.allow_chat and not cfg.allow_commands):
+            return
+        api_key = self.get_api_key(slug)
+        if not api_key or not self._within_budget(slug, cfg):
+            return
+
+        rt = self._runtime(slug)
+        now = time.monotonic()
+        if now - rt.last_reply_at < max(cfg.min_cooldown_sec, 75):
+            return
+
+        bots = await self._fetch_online_bots(slug)
         if not bots:
             return
 
-        speaker = random.choice(bots[: max(1, cfg.max_ai_bots)])
+        ai_pool = bots[: max(1, cfg.max_ai_bots)]
+        non_last = [b for b in ai_pool if str(b.get("nick", "")) != rt.last_speaker]
+        speaker = random.choice(non_last or ai_pool)
         speaker_nick = str(speaker.get("nick", ""))
         if not speaker_nick:
             return
@@ -635,68 +930,36 @@ class BotAiAgent:
         rt.last_reply_at = now
         rt.req_timestamps.append(now)
 
-        topics = [
-            "спроси что-нибудь короткое про фазы OneBlock или фарм на острове",
-            "поделись короткой репликой про свой остров, магазин /shop или продажу ресурсов /sellall",
-            "напиши короткую нейтральную фразу живого игрока в чате SkyBlock (вопрос или наблюдение)",
-            "спроси, кто сколько уже накопил монет или на каком уровне острова",
+        intents = [
+            "спроси в чате совет, что выгоднее первым качать в /is upgrade (руды, границы или торговлю)",
+            "коротко поделись живой мыслью про фарм на OneBlock, квесты /quests или продажу ресов",
+            "проверь свои квесты/апгрейды (можешь вызвать claim_quests или upgrade_island если хватает монет) и напиши короткую живую реплику в чат",
+            "спроси у игроков в чате, можно ли к кому-нибудь заглянуть на остров через /is visit посмотреть как построились",
+            "напиши короткое живое наблюдение или вопрос про мобов на ванблоке / фазы биомов / экономику сервера",
         ]
-        recent = "\n".join(list(rt.chat_history)[-6:]) or "(в чате тихо)"
-        progress_card = _read_skyblock_player_state(speaker_nick) if slug == "skyblock" else ""
-        user_prompt = (
-            f"Твой ник: {speaker_nick}. Сервер: {slug}.\n"
-            f"{progress_card}\n\n"
-            f"Последние сообщения в чате:\n{recent}\n\n"
-            f"В чате сейчас тишина — {random.choice(topics)}, строго опираясь на свой реальный прогресс выше. "
-            f"Вызови send_chat с 1 короткой естественной фразой (до 85 символов, без кавычек)."
-        )
-        api_base = cfg.api_base.rstrip("/")
-        try:
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                resp = await client.post(
-                    f"{api_base}/chat/completions",
-                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                    json={
-                        "model": cfg.model,
-                        "messages": [
-                            {"role": "system", "content": cfg.system_prompt},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                        "tools": LIGHT_TOOLS,
-                        "tool_choice": {"type": "function", "function": {"name": "send_chat"}},
-                        "max_tokens": 90,
-                        "temperature": 0.95,
-                    },
-                )
-            if resp.status_code >= 400:
-                rt.last_error = f"DeepSeek HTTP {resp.status_code}"
-                return
-            data = resp.json()
-            usage = data.get("usage") or {}
-            self._record_usage(slug, cfg.model, usage)
-            rt.last_error = None
+        recent = "\n".join(list(rt.chat_history)[-6:]) or "(в чате пока тихо)"
+        progress_card = _read_skyblock_player_state(speaker_nick, speaker) if slug == "skyblock" else ""
+        persona = _persona_for_nick(speaker_nick)
+        other_nicks = [str(b.get("nick")) for b in bots if b.get("nick") and b.get("nick") != speaker_nick][:6]
 
-            msg = (data.get("choices") or [{}])[0].get("message") or {}
-            tool_calls = msg.get("tool_calls") or []
-            if not tool_calls:
-                return
-            raw_args = (tool_calls[0].get("function") or {}).get("arguments") or "{}"
-            args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-            reply_msg = str(args.get("message") or "").replace("\n", " ").strip()[:120]
-            if reply_msg and not reply_msg.startswith("/"):
-                async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
-                    await client.post(
-                        f"{base}/api/bots/{speaker_nick}/chat",
-                        json={"message": reply_msg},
-                        headers=headers,
-                    )
-                self._log_action(slug, f"[{speaker_nick}] инициировал чат: {reply_msg}")
-        except Exception as exc:
-            rt.last_error = f"{exc.__class__.__name__}: {exc}"
+        user_prompt = (
+            f"Твой ник: {speaker_nick}. {persona}\n"
+            f"{progress_card}\n"
+            f"Другие игроки онлайн: {', '.join(other_nicks) if other_nicks else 'нет'}.\n\n"
+            f"Последние сообщения в чате:\n{recent}\n\n"
+            f"Задание: {random.choice(intents)}. "
+            f"Не повторяй предыдущие темы из истории чата. Вызови send_chat (и при желании одно игровое действие)."
+        )
+
+        sent_msg = await self._call_deepseek_and_act(
+            slug, cfg, api_key, speaker_nick, user_prompt, tool_choice="auto", typing_delay=(0.8, 2.2)
+        )
+        if sent_msg and len(bots) >= 2 and random.random() < 0.55:
+            asyncio.create_task(self._bot_followup_reply(slug, speaker_nick, sent_msg))
 
     async def _proactive_loop(self) -> None:
-        logger.info("BotAiAgent proactive chat loop started")
-        await asyncio.sleep(20.0)
+        logger.info("BotAiAgent proactive gameplay & chat loop started")
+        await asyncio.sleep(18.0)
         while True:
             for slug, cfg in list(self.configs.items()):
                 try:
@@ -705,7 +968,7 @@ class BotAiAgent:
                     raise
                 except Exception as exc:
                     logger.warning("BotAiAgent proactive error (%s): %s", slug, exc)
-            await asyncio.sleep(random.uniform(180.0, 390.0))
+            await asyncio.sleep(random.uniform(140.0, 290.0))
 
     async def _ws_loop(self) -> None:
         logger.info("BotAiAgent background listener started")
