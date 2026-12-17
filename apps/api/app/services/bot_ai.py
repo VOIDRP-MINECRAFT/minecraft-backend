@@ -750,7 +750,8 @@ class BotAiAgent:
         return sent_chat
 
     async def _handle_chat_event(self, ev: dict[str, Any]) -> None:
-        if ev.get("kind") != "chat":
+        kind = str(ev.get("kind") or "")
+        if kind not in ("chat", "player_chat"):
             return
         slug = str(ev.get("server_slug") or "skyblock").strip().lower()
         text = str(ev.get("text") or "").strip()
@@ -796,8 +797,8 @@ class BotAiAgent:
         if any(low.startswith(f"[{n}]") for n in bot_nicks_low):
             return
 
-        is_server_event = sender_nick is None and any(k in low for k in ("небесный сундук", "счастливый час"))
-        is_human_player = sender_nick is not None and sender_nick.lower() not in bot_nicks_low
+        is_server_event = kind != "player_chat" and sender_nick is None and any(k in low for k in ("небесный сундук", "счастливый час"))
+        is_human_player = (kind == "player_chat") or (sender_nick is not None and sender_nick.lower() not in bot_nicks_low)
 
         if not is_human_player and not is_server_event:
             return
@@ -892,7 +893,9 @@ class BotAiAgent:
                         "tools": GAMEPLAY_TOOLS,
                         "tool_choice": tool_choice,
                         "max_tokens": 140,
-                        "temperature": 0.9,
+                        "temperature": 1.05,
+                        "presence_penalty": 0.8,
+                        "frequency_penalty": 0.6,
                     },
                 )
             if resp.status_code >= 400:
@@ -977,25 +980,27 @@ class BotAiAgent:
         rt.last_reply_at = now
         rt.req_timestamps.append(now)
 
-        intents = [
-            "оцени своё текущее состояние (блоки, монеты, голод, хотбар) и прими игровое решение: расширить остров (expand_island), забрать квесты (claim_quests), купить апгрейд (upgrade_island) или продать ресы (sell_resources); при желании коротко напиши об этом в чат",
-            "спроси в чате совет, что выгоднее первым качать в /is upgrade (руды, границы или торговлю) — и заодно сделай полезное игровое действие",
-            "коротко поделись живой мыслью про расширение острова / фарм на OneBlock / квесты /quests и выбери следующее игровое действие",
-            "спроси у игроков в чате, можно ли к кому-нибудь заглянуть на остров через /is visit посмотреть как построились",
-            "напиши короткое живое наблюдение или вопрос про мобов на ванблоке / фазы биомов / экономику сервера",
-        ]
-        recent = "\n".join(list(rt.chat_history)[-6:]) or "(в чате пока тихо)"
+        recent = "\n".join(list(rt.chat_history)[-12:]) or "(в чате пока тихо)"
         progress_card = _read_skyblock_player_state(speaker_nick, speaker) if slug == "skyblock" else ""
         persona = _persona_for_nick(speaker_nick)
         other_nicks = [str(b.get("nick")) for b in bots if b.get("nick") and b.get("nick") != speaker_nick][:6]
 
+        moods = [
+            "поболтать на свободную игровую или житейскую тему как обычный игрок в чате",
+            "поделиться короткой случайной мыслью, шуткой или наблюдением во время игры",
+            "спросить что-нибудь неожиданное или простое у игроков онлайн",
+            "прокомментировать свою игру на острове (стройка, мобы, фарм, ресурсы, музыка на фоне, планы на остров)",
+            "подумать какое игровое действие сейчас сделать (expand_island, claim_quests, upgrade_island, sell_resources) и при желании бросить пару слов в чат",
+        ]
         user_prompt = (
             f"Твой ник: {speaker_nick}. {persona}\n"
             f"{progress_card}\n"
             f"Другие игроки онлайн: {', '.join(other_nicks) if other_nicks else 'нет'}.\n\n"
-            f"Последние сообщения в чате:\n{recent}\n\n"
-            f"Задание: {random.choice(intents)}. "
-            f"Не повторяй предыдущие темы из истории чата. Вызови send_chat (и при желании одно игровое действие)."
+            f"История последних сообщений в чате (ОБЯЗАТЕЛЬНО прочти и НЕ повторяй эти темы и слова!):\n{recent}\n\n"
+            f"Настроение сейчас: {random.choice(moods)}.\n"
+            f"Придумай абсолютно СВОЮ, свежую, короткую, живую реплику (3-12 слов), не похожую на предыдущие сообщения в чате. "
+            f"ЗАПРЕЩЕНО снова спрашивать про «/is visit» или «что первым качать в /is upgrade — руды, границы или торговлю»! "
+            f"Вызови send_chat (и при желании 1 игровое действие)."
         )
 
         sent_msg = await self._call_deepseek_and_act(
