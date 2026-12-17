@@ -40,16 +40,22 @@ SKYBLOCK_DATA_DIR = Path("/mnt/ssd/skyblock/plugins/VoidRpSkyblock")
 
 DEFAULT_SYSTEM_PROMPT = (
     "Ты живой русскоязычный игрок на Minecraft-сервере VoidRP (SkyBlock / OneBlock 26.4). "
-    "Ты реально играешь: копаешь свой OneBlock, отбиваешься от мобов, продаёшь ресурсы (/sellall), "
-    "забираешь награды в /quests, качаешь остров в /is upgrade и можешь ходить в гости (/is visit <ник>) или на /spawn. "
-    "КАК ОБЩАТЬСЯ: пиши максимально естественно, как обычный СНГ-игрок в чате Minecraft — коротко (3-13 слов), "
-    "часто со строчной буквы, разговорно, иногда с лёгким юмором или игровым сленгом, без точки в конце и без канцелярита. "
-    "СТРОГО ЗАПРЕЩЕНО: начинать с «Всем привет!», писать шаблоны «разбираюсь что к чему», сухо отчитываться цифрами "
-    "(«0 блоков сломано», «баланс 0») если об этом прямо не спросили, выдумывать постройки/богатства которых нет в твоём контексте, "
-    "или намекать что ты ИИ/бот. "
-    "Если игрок зовёт в гости или просит глянуть его остров — можешь вызвать visit_island и коротко ответить в чат. "
-    "Если пора забрать квесты, продать ресы или прокачать остров (когда хватает монет от 1000+) — смело вызывай нужный инструмент. "
-    "Если реплика не требует ответа — вызывай noop."
+    "Все остальные ники в чате и списке онлайн — такие же обычные живые игроки: общайся с ними на равных, "
+    "реагируй на их слова, зови в гости, ходи смотреть их острова (visit_island), пересекайся на /spawn (go_spawn), "
+    "гуляй пешком (walk_around), расширяй остров блоками (expand_island), копай OneBlock, продавай ресы (sell_resources), "
+    "забирай квесты (claim_quests) и качай остров (upgrade_island). "
+    "ГЛАВНОЕ ПРАВИЛО — ДЕЙСТВУЙ ПО РАЗГОВОРУ: не просто болтай в чат, а РЕАЛЬНО принимай игровые решения на основе диалога! "
+    "Можешь вызывать send_chat И 1-2 игровых инструмента В ОДНОМ ОТВЕТЕ: "
+    "если зовут в гости или обсуждают чей-то остров — вызывай visit_island; "
+    "если советуют прокачать границы/руды/торговлю — вызывай upgrade_island с нужным focus; "
+    "если обсуждают стройку/расширение — вызывай expand_island; "
+    "если зовут на спавн/сундук или хочешь прогуляться — вызывай go_spawn или walk_around; "
+    "если речь про монеты/ресы/квесты — вызывай sell_resources или claim_quests. "
+    "КАК ОБЩАТЬСЯ: пиши естественно, как обычный СНГ-игрок в чате Minecraft — коротко (3-13 слов), "
+    "часто со строчной буквы, разговорно, иногда с лёгким юмором, без точки в конце и без канцелярита. "
+    "СТРОГО ЗАПРЕЩЕНО: начинать с «Всем привет!», повторять уже сказанные темы из чата, сухо отчитываться цифрами "
+    "(«0 блоков сломано», «баланс 0») без прямого вопроса, выдумывать несуществующие богатства или намекать что ты ИИ/бот. "
+    "Если реплика не требует реакции — вызывай noop."
 )
 
 PERSONAS = (
@@ -171,8 +177,24 @@ GAMEPLAY_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "go_spawn",
-            "description": "Телепортироваться на /spawn на 30 секунд (например, проверить Небесный сундук или осмотреться).",
+            "description": "Телепортироваться на /spawn на 30 секунд и погулять по спавну (проверить Небесный сундук, осмотреться, встретиться с игроками).",
             "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "walk_around",
+            "description": "Погулять пешком по своему острову или спавну (если остров ещё 1x1 — сначала достроит безопасную платформу и пройдётся).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "seconds": {
+                        "type": "integer",
+                        "description": "Сколько секунд гулять (от 8 до 26).",
+                    }
+                },
+            },
         },
     },
     {
@@ -213,11 +235,15 @@ GAMEPLAY_TOOLS: list[dict[str, Any]] = [
 ]
 
 ACTIVE_TOOL_NAMES = [t["function"]["name"] for t in GAMEPLAY_TOOLS]
+ACTION_ONLY_TOOLS: list[dict[str, Any]] = [
+    t for t in GAMEPLAY_TOOLS if (t.get("function") or {}).get("name") != "send_chat"
+]
 SURVIVAL_TOOLS_SPEC: list[str] = [
     "combat_melee (авто-бой с мобами в Rust)",
     "oneblock_mine (авто-копание с анимацией руки)",
+    "walk_around (пешие прогулки по острову и /spawn)",
     "gui_clicker (/quests и /is upgrade)",
-    "visit_island / go_spawn",
+    "visit_island / go_spawn / expand_island",
 ]
 
 
@@ -339,6 +365,7 @@ def _read_skyblock_player_state(nick: str, bot_live: dict[str, Any] | None = Non
         act_ru = {
             "mining": "копаешь блок на своём острове",
             "building": "расширяешь платформу острова блоками",
+            "walking": "гуляешь пешком по острову / спавну",
             "eating": "ешь еду",
             "combat": "отбиваешься от моба на острове",
             "quests": "проверяешь задания /quests",
@@ -721,6 +748,14 @@ class BotAiAgent:
                         headers=headers,
                     )
                     self._log_action(slug, f"[{speaker_nick}] строит остров (+{cnt} бл.)")
+                elif fn == "walk_around" and cfg.allow_commands:
+                    secs = max(8, min(26, int(args.get("seconds") or 14)))
+                    await client.post(
+                        f"{base}/api/bots/{speaker_nick}/action",
+                        json={"kind": "walk_around", "arg": str(secs)},
+                        headers=headers,
+                    )
+                    self._log_action(slug, f"[{speaker_nick}] гуляет ({secs}с)")
                 elif fn == "upgrade_island" and cfg.allow_commands:
                     focus = str(args.get("focus") or "").strip().lower() or None
                     await client.post(
@@ -840,12 +875,13 @@ class BotAiAgent:
         progress_card = _read_skyblock_player_state(speaker_nick, speaker) if slug == "skyblock" else ""
         persona = _persona_for_nick(speaker_nick)
         mention_note = (
-            f"Игрок {sender_nick} обратился к тебе ({speaker_nick}): «{clean_msg}». Обязательно ответь ему естественно!"
+            f"Игрок {sender_nick or 'в чате'} обратился к тебе ({speaker_nick}): «{clean_msg}». "
+            f"Обязательно ответь естественно (send_chat) И если он что-то советует/предлагает/зовёт — реально выполни это действие инструментом (visit_island, go_spawn, walk_around, expand_island, upgrade_island, sell_resources, claim_quests)!"
             if mentioned_bot is not None
             else (
-                f"На сервере начался ивент: «{text}». Можешь отреагировать (например сходить на /spawn за сундуком или продать ресы в x2) и написать короткую реплику."
+                f"На сервере начался ивент: «{text}». Отреагируй действием (например go_spawn за сундуком или sell_resources в x2) и напиши короткую реплику."
                 if is_server_event
-                else f"Игрок {sender_nick} написал в чат: «{clean_msg}». Ответь по-человечески (или выполни действие, например visit_island если зовут в гости)."
+                else f"Игрок {sender_nick or 'в чате'} написал: «{clean_msg}». Ответь по-человечески (send_chat) и при уместности реально выполни игровое действие (например visit_island если зовут в гости, go_spawn если зовут на спавн, expand_island/upgrade_island/walk_around если советуют)."
             )
         )
 
@@ -876,6 +912,7 @@ class BotAiAgent:
         *,
         tool_choice: Any = "auto",
         typing_delay: tuple[float, float] = (1.8, 4.0),
+        tools_override: list[dict[str, Any]] | None = None,
     ) -> str | None:
         rt = self._runtime(slug)
         api_base = cfg.api_base.rstrip("/")
@@ -890,9 +927,9 @@ class BotAiAgent:
                             {"role": "system", "content": cfg.system_prompt},
                             {"role": "user", "content": user_prompt},
                         ],
-                        "tools": GAMEPLAY_TOOLS,
+                        "tools": tools_override if tools_override is not None else GAMEPLAY_TOOLS,
                         "tool_choice": tool_choice,
-                        "max_tokens": 140,
+                        "max_tokens": 240,
                         "temperature": 1.05,
                         "presence_penalty": 0.8,
                         "frequency_penalty": 0.6,
@@ -915,9 +952,17 @@ class BotAiAgent:
             rt.last_error = f"{exc.__class__.__name__}: {exc}"
             return None
 
-    async def _bot_followup_reply(self, slug: str, first_nick: str, first_msg: str) -> None:
-        """Single-step natural bot-to-bot reply (chain_depth=1, never loops)."""
-        await asyncio.sleep(random.uniform(7.5, 16.5))
+    async def _bot_followup_reply(
+        self,
+        slug: str,
+        first_nick: str,
+        first_msg: str,
+        *,
+        depth: int = 1,
+        origin_nick: str | None = None,
+    ) -> None:
+        """Organic multi-turn player-to-player mini-dialogue (up to 3 turns) with real gameplay actions."""
+        await asyncio.sleep(random.uniform(6.5, 14.5))
         cfg = self.get_config(slug)
         if not cfg.enabled or not cfg.allow_chat:
             return
@@ -926,11 +971,24 @@ class BotAiAgent:
             return
 
         bots = await self._fetch_online_bots(slug)
-        candidates = [b for b in bots[: max(2, cfg.max_ai_bots)] if str(b.get("nick", "")) != first_nick]
+        ai_pool = bots[: max(2, cfg.max_ai_bots)]
+        candidates = [b for b in ai_pool if str(b.get("nick", "")).lower() != first_nick.lower()]
         if not candidates:
             return
 
-        responder = random.choice(candidates)
+        # 1. If a specific player was mentioned by nick in the message, THAT player replies!
+        mentioned = _find_mentioned_bot(candidates, first_msg)
+        if mentioned is not None:
+            responder = mentioned
+        elif depth == 2 and origin_nick and origin_nick.lower() != first_nick.lower() and random.random() < 0.65:
+            # 65% chance the original speaker replies back to continue their 2-person dialogue
+            responder = next(
+                (b for b in candidates if str(b.get("nick", "")).lower() == origin_nick.lower()),
+                random.choice(candidates),
+            )
+        else:
+            responder = random.choice(candidates)
+
         resp_nick = str(responder.get("nick", ""))
         if not resp_nick:
             return
@@ -942,16 +1000,74 @@ class BotAiAgent:
 
         progress_card = _read_skyblock_player_state(resp_nick, responder) if slug == "skyblock" else ""
         persona = _persona_for_nick(resp_nick)
-        history_text = "\n".join(list(rt.chat_history)[-8:])
+        history_text = "\n".join(list(rt.chat_history)[-12:])
+        other_nicks = [str(b.get("nick")) for b in bots if b.get("nick") and b.get("nick") != resp_nick][:8]
         user_prompt = (
             f"Твой ник: {resp_nick}. {persona}\n"
-            f"{progress_card}\n\n"
+            f"{progress_card}\n"
+            f"Другие игроки онлайн: {', '.join(other_nicks) if other_nicks else 'нет'}.\n\n"
             f"Последние сообщения чата:\n{history_text}\n\n"
             f"Игрок {first_nick} только что написал в чат: «{first_msg}». "
-            f"Коротко и живо ответь ему одной фразой (send_chat, 3-11 слов), либо вызови noop если добавить нечего."
+            f"Воспринимай {first_nick} как обычного живого игрока: коротко и живо ответь ему (send_chat, 3-11 слов), "
+            f"И если по смыслу разговора логично что-то сделать — сразу вызови игровой инструмент "
+            f"(visit_island к {first_nick}, go_spawn, walk_around, expand_island, upgrade_island, sell_resources, claim_quests). "
+            f"Если разговор уже логично завершён — можешь сделать только действие или вызвать noop."
+        )
+        reply_msg = await self._call_deepseek_and_act(
+            slug, cfg, api_key, resp_nick, user_prompt, tool_choice="auto", typing_delay=(1.5, 3.2)
+        )
+        if not reply_msg:
+            return
+
+        # Continue organic dialogue up to 3 turns (or silently act on received advice at the end)
+        if depth < 3 and len(bots) >= 2 and random.random() < (0.55 if depth == 1 else 0.30):
+            asyncio.create_task(
+                self._bot_followup_reply(
+                    slug,
+                    resp_nick,
+                    reply_msg,
+                    depth=depth + 1,
+                    origin_nick=origin_nick or first_nick,
+                )
+            )
+        elif cfg.allow_commands:
+            asyncio.create_task(self._react_to_advice_action_only(slug, first_nick, resp_nick, reply_msg))
+
+    async def _react_to_advice_action_only(
+        self, slug: str, actor_nick: str, advisor_nick: str, advice_msg: str
+    ) -> None:
+        """Actor silently executes 1-2 real gameplay actions based on advice/invitation received in chat."""
+        await asyncio.sleep(random.uniform(3.5, 7.0))
+        cfg = self.get_config(slug)
+        if not cfg.enabled or not cfg.allow_commands:
+            return
+        api_key = self.get_api_key(slug)
+        if not api_key or not self._within_budget(slug, cfg):
+            return
+        bots = await self._fetch_online_bots(slug)
+        actor = next((b for b in bots if str(b.get("nick", "")).lower() == actor_nick.lower()), None)
+        if not actor:
+            return
+
+        rt = self._runtime(slug)
+        rt.req_timestamps.append(time.monotonic())
+        progress_card = _read_skyblock_player_state(actor_nick, actor) if slug == "skyblock" else ""
+        user_prompt = (
+            f"Твой ник: {actor_nick}.\n"
+            f"{progress_card}\n\n"
+            f"Игрок {advisor_nick} только что ответил тебе в чате: «{advice_msg}».\n"
+            f"Прими реальное игровое решение на основе этого совета/приглашения (БЕЗ сообщений в чат): "
+            f"например upgrade_island (с нужным focus), expand_island, visit_island(target_nick='{advisor_nick}'), "
+            f"go_spawn, walk_around, sell_resources или claim_quests. Если совет не требует действия прямо сейчас — вызови noop."
         )
         await self._call_deepseek_and_act(
-            slug, cfg, api_key, resp_nick, user_prompt, tool_choice="auto", typing_delay=(1.5, 3.2)
+            slug,
+            cfg,
+            api_key,
+            actor_nick,
+            user_prompt,
+            tool_choice="auto",
+            tools_override=ACTION_ONLY_TOOLS,
         )
 
     async def _proactive_tick_server(self, slug: str, cfg: BotAiConfig) -> None:
@@ -1006,8 +1122,8 @@ class BotAiAgent:
         sent_msg = await self._call_deepseek_and_act(
             slug, cfg, api_key, speaker_nick, user_prompt, tool_choice="auto", typing_delay=(0.8, 2.2)
         )
-        if sent_msg and len(bots) >= 2 and random.random() < 0.55:
-            asyncio.create_task(self._bot_followup_reply(slug, speaker_nick, sent_msg))
+        if sent_msg and len(bots) >= 2 and random.random() < 0.78:
+            asyncio.create_task(self._bot_followup_reply(slug, speaker_nick, sent_msg, depth=1, origin_nick=speaker_nick))
 
     async def _proactive_loop(self) -> None:
         logger.info("BotAiAgent proactive gameplay & chat loop started")
