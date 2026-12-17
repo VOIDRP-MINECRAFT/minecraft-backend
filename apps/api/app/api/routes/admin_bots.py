@@ -164,6 +164,15 @@ async def list_bots(
     server_metrics = await asyncio.to_thread(_collect_server_metrics, session, server)
     try:
         data = await _proxy_request("GET", "/api/bots", params={"server_slug": slug})
+        ai_cfg = bot_ai_agent.get_config(slug)
+        ai_active = bool(ai_cfg.enabled and bot_ai_agent.get_api_key(slug))
+        ai_assigned = 0
+        for b in data.get("bots") or []:
+            if ai_active and b.get("status") == "online" and ai_assigned < ai_cfg.max_ai_bots:
+                b["is_ai"] = True
+                ai_assigned += 1
+            else:
+                b["is_ai"] = False
         data["service_online"] = True
         data["server_slug"] = slug
         data["presets"] = TARGET_PRESETS
