@@ -168,6 +168,7 @@ class BotAiAgent:
         self._secrets: dict[str, str] = self._load_secrets()
         self._rt: dict[str, _AiServerRuntime] = {}
         self._task: asyncio.Task[None] | None = None
+        self._proactive_task: asyncio.Task[None] | None = None
 
     def _load_configs(self) -> dict[str, BotAiConfig]:
         out: dict[str, BotAiConfig] = {}
@@ -328,14 +329,17 @@ class BotAiAgent:
     def start(self) -> None:
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._ws_loop(), name="voidrp-bot-ai-agent")
+        if self._proactive_task is None or self._proactive_task.done():
+            self._proactive_task = asyncio.create_task(self._proactive_loop(), name="voidrp-bot-ai-proactive")
 
     async def stop(self) -> None:
-        if self._task is not None and not self._task.done():
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+        for t in (self._task, self._proactive_task):
+            if t is not None and not t.done():
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
 
     def _botpool_headers(self) -> dict[str, str]:
         s = get_settings()
@@ -479,6 +483,115 @@ class BotAiAgent:
                     self._log_action(slug, f"[{speaker_nick}] команда: {cmd}")
         except Exception as exc:
             rt.last_error = f"{exc.__class__.__name__}: {exc}"
+
+    async def _proactive_tick_server(self, slug: str, cfg: BotAiConfig) -> None:
+        if not cfg.enabled or not cfg.allow_chat:
+            return
+        api_key = self.get_api_key(slug)
+        if not api_key:
+            return
+        rt = self._runtime(slug)
+        now = time.monotonic()
+        if now - rt.last_reply_at < max(cfg.min_cooldown_sec, 120):
+            return
+        if rt.tokens_used_today >= cfg.daily_token_limit:
+            return
+        while rt.req_timestamps and now - rt.req_timestamps[0] > 60.0:
+            rt.req_timestamps.popleft()
+        if len(rt.req_timestamps) >= cfg.max_rpm:
+            return
+
+        base = self._botpool_base()
+        headers = self._botpool_headers()
+        try:
+            async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
+                b_resp = await client.get(f"{base}/api/bots", params={"server_slug": slug}, headers=headers)
+                if b_resp.status_code >= 400:
+                    return
+                bots = [b for b in (b_resp.json().get("bots") or []) if b.get("status") == "online"]
+        except Exception:
+            return
+        if not bots:
+            return
+
+        speaker = random.choice(bots[: max(1, cfg.max_ai_bots)])
+        speaker_nick = str(speaker.get("nick", ""))
+        if not speaker_nick:
+            return
+
+        rt.last_reply_at = now
+        rt.req_timestamps.append(now)
+
+        topics = [
+            "спроси что-нибудь короткое про фазы OneBlock или фарм на острове",
+            "поделись короткой репликой про свой остров, магазин /shop или продажу ресурсов /sellall",
+            "напиши короткую нейтральную фразу живого игрока в чате SkyBlock (вопрос или наблюдение)",
+            "спроси, кто сколько уже накопил монет или на каком уровне острова",
+        ]
+        recent = "\n".join(list(rt.chat_history)[-6:]) or "(в чате тихо)"
+        user_prompt = (
+            f"Твой ник: {speaker_nick}. Сервер: {slug}.\n"
+            f"Последние сообщения в чате:\n{recent}\n\n"
+            f"В чате сейчас тишина — {random.choice(topics)}. "
+            f"Вызови send_chat с 1 короткой естественной фразой (до 85 символов, без кавычек)."
+        )
+        api_base = cfg.api_base.rstrip("/")
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.post(
+                    f"{api_base}/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": cfg.model,
+                        "messages": [
+                            {"role": "system", "content": cfg.system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "tools": LIGHT_TOOLS,
+                        "tool_choice": {"type": "function", "function": {"name": "send_chat"}},
+                        "max_tokens": 90,
+                        "temperature": 0.95,
+                    },
+                )
+            if resp.status_code >= 400:
+                rt.last_error = f"DeepSeek HTTP {resp.status_code}"
+                return
+            data = resp.json()
+            usage = data.get("usage") or {}
+            rt.tokens_used_today += int(usage.get("total_tokens") or 0)
+            rt.requests_today += 1
+            rt.last_error = None
+
+            msg = (data.get("choices") or [{}])[0].get("message") or {}
+            tool_calls = msg.get("tool_calls") or []
+            if not tool_calls:
+                return
+            raw_args = (tool_calls[0].get("function") or {}).get("arguments") or "{}"
+            args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            reply_msg = str(args.get("message") or "").replace("\n", " ").strip()[:120]
+            if reply_msg and not reply_msg.startswith("/"):
+                async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
+                    await client.post(
+                        f"{base}/api/bots/{speaker_nick}/chat",
+                        json={"message": reply_msg},
+                        headers=headers,
+                    )
+                self._log_action(slug, f"[{speaker_nick}] инициировал чат: {reply_msg}")
+        except Exception as exc:
+            rt.last_error = f"{exc.__class__.__name__}: {exc}"
+
+    async def _proactive_loop(self) -> None:
+        logger.info("BotAiAgent proactive chat loop started")
+        await asyncio.sleep(20.0)
+        while True:
+            for slug, cfg in list(self.configs.items()):
+                try:
+                    await self._proactive_tick_server(slug, cfg)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("BotAiAgent proactive error (%s): %s", slug, exc)
+            await asyncio.sleep(random.uniform(180.0, 390.0))
 
     async def _ws_loop(self) -> None:
         logger.info("BotAiAgent background listener started")
