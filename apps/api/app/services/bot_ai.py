@@ -91,6 +91,38 @@ GAMEPLAY_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "expand_island",
+            "description": "Расширить платформу своего острова (поставить N блоков вокруг OneBlock из накопленных ресурсов).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "blocks": {
+                        "type": "integer",
+                        "description": "Сколько блоков поставить за подход (от 2 до 12).",
+                    }
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "eat_food",
+            "description": "Поесть еду из хотбара, если низкий голод (<16) или мало здоровья.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mine_oneblock",
+            "description": "Вернуться к активному копанию OneBlock.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "claim_quests",
             "description": "Открыть /quests и забрать награды за выполненные ежедневные задания и вехи.",
             "parameters": {"type": "object", "properties": {}},
@@ -306,13 +338,18 @@ def _read_skyblock_player_state(nick: str, bot_live: dict[str, Any] | None = Non
         act = bot_live.get("activity_state", "mining")
         act_ru = {
             "mining": "копаешь блок на своём острове",
+            "building": "расширяешь платформу острова блоками",
+            "eating": "ешь еду",
             "combat": "отбиваешься от моба на острове",
             "quests": "проверяешь задания /quests",
             "upgrading": "смотришь прокачку /is upgrade",
             "visiting": "гуляешь в гостях / на спавне",
             "idle": "стоишь на острове",
         }.get(str(act), "на острове")
-        live_part = f"Сейчас ты {act_ru} (здоровье {hp}/20). "
+        food = bot_live.get("food", 20)
+        placed = bot_live.get("blocks_placed", 0)
+        hb = bot_live.get("hotbar_filled", 0)
+        live_part = f"Сейчас ты {act_ru} (HP {hp}/20, голод {food}/20, слотов с предметами в хотбаре: {hb}/9, поставил блоков за сессию: {placed}). "
 
     info = by_nick.get(nick.lower())
     if not info:
@@ -661,12 +698,14 @@ class BotAiAgent:
                         sent_chat = reply_msg
                         self._runtime(slug).last_speaker = speaker_nick
                         self._log_action(slug, f"[{speaker_nick}] чат: {reply_msg}")
-                elif fn in ("claim_quests", "sell_resources", "go_spawn", "go_home") and cfg.allow_commands:
+                elif fn in ("claim_quests", "sell_resources", "go_spawn", "go_home", "eat_food", "mine_oneblock") and cfg.allow_commands:
                     act_map = {
                         "claim_quests": "claim_quests",
                         "sell_resources": "sell_all",
                         "go_spawn": "go_spawn",
                         "go_home": "go_home",
+                        "eat_food": "eat_food",
+                        "mine_oneblock": "mine_oneblock",
                     }
                     await client.post(
                         f"{base}/api/bots/{speaker_nick}/action",
@@ -674,6 +713,14 @@ class BotAiAgent:
                         headers=headers,
                     )
                     self._log_action(slug, f"[{speaker_nick}] действие: {fn}")
+                elif fn == "expand_island" and cfg.allow_commands:
+                    cnt = max(2, min(12, int(args.get("blocks") or 6)))
+                    await client.post(
+                        f"{base}/api/bots/{speaker_nick}/action",
+                        json={"kind": "expand_island", "arg": str(cnt)},
+                        headers=headers,
+                    )
+                    self._log_action(slug, f"[{speaker_nick}] строит остров (+{cnt} бл.)")
                 elif fn == "upgrade_island" and cfg.allow_commands:
                     focus = str(args.get("focus") or "").strip().lower() or None
                     await client.post(
@@ -931,9 +978,9 @@ class BotAiAgent:
         rt.req_timestamps.append(now)
 
         intents = [
-            "спроси в чате совет, что выгоднее первым качать в /is upgrade (руды, границы или торговлю)",
-            "коротко поделись живой мыслью про фарм на OneBlock, квесты /quests или продажу ресов",
-            "проверь свои квесты/апгрейды (можешь вызвать claim_quests или upgrade_island если хватает монет) и напиши короткую живую реплику в чат",
+            "оцени своё текущее состояние (блоки, монеты, голод, хотбар) и прими игровое решение: расширить остров (expand_island), забрать квесты (claim_quests), купить апгрейд (upgrade_island) или продать ресы (sell_resources); при желании коротко напиши об этом в чат",
+            "спроси в чате совет, что выгоднее первым качать в /is upgrade (руды, границы или торговлю) — и заодно сделай полезное игровое действие",
+            "коротко поделись живой мыслью про расширение острова / фарм на OneBlock / квесты /quests и выбери следующее игровое действие",
             "спроси у игроков в чате, можно ли к кому-нибудь заглянуть на остров через /is visit посмотреть как построились",
             "напиши короткое живое наблюдение или вопрос про мобов на ванблоке / фазы биомов / экономику сервера",
         ]
@@ -968,7 +1015,7 @@ class BotAiAgent:
                     raise
                 except Exception as exc:
                     logger.warning("BotAiAgent proactive error (%s): %s", slug, exc)
-            await asyncio.sleep(random.uniform(140.0, 290.0))
+            await asyncio.sleep(random.uniform(75.0, 165.0))
 
     async def _ws_loop(self) -> None:
         logger.info("BotAiAgent background listener started")
