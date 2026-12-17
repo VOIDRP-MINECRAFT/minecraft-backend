@@ -1,12 +1,12 @@
 """Admin panel proxy to the local Rust Minecraft load-test bot pool (127.0.0.1:8095).
 
-All endpoints are guarded by RBAC permissions (`bots.view` / `bots.manage`).
+All endpoints are server-scoped and guarded by RBAC permissions (`bots.view` / `bots.manage`).
 The Rust binary never binds publicly and authenticates via `X-Botpool-Secret`.
 """
 from __future__ import annotations
 
 import asyncio
-import secrets
+import json
 from typing import Annotated, Any
 from urllib.parse import urlencode
 from uuid import UUID
@@ -21,9 +21,9 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from apps.api.app.config import get_settings
-from apps.api.app.core.legal_documents import DOC_DISTRIBUTION
+from apps.api.app.core import server_ops, server_reports
 from apps.api.app.core.permissions import resolve_user_permissions
-from apps.api.app.core.security import decode_access_token, hash_password
+from apps.api.app.core.security import decode_access_token
 from apps.api.app.db import get_db_session
 from apps.api.app.dependencies.admin import request_server_id, require_permission
 from apps.api.app.models.game_server import GameServer
@@ -55,11 +55,60 @@ def _botpool_base() -> str:
     return get_settings().botpool_url.rstrip("/")
 
 
-async def _proxy_request(method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+def _resolve_current_server(request: Request, session: Session) -> tuple[str, GameServer | None]:
+    sid = request_server_id(request, session)
+    srv = session.get(GameServer, sid) if sid is not None else None
+    if srv is None:
+        srv = session.query(GameServer).filter(GameServer.slug == "skyblock").first()
+    if srv is None:
+        srv = session.query(GameServer).filter(GameServer.is_default.is_(True)).first()
+    return (srv.slug if srv else "skyblock"), srv
+
+
+def _collect_server_metrics(session: Session, server: GameServer | None) -> dict[str, Any] | None:
+    if server is None:
+        return None
+    report = server_reports.monitoring(session, server)
+    if report is not None:
+        return {
+            "online": True,
+            "tps": report.get("tps"),
+            "mspt": report.get("mspt"),
+            "memory_used_mb": report.get("memory_used_mb"),
+            "memory_max_mb": report.get("memory_max_mb"),
+            "players_online": report.get("online"),
+            "players_max": report.get("max"),
+            "source": "plugin",
+        }
+    if server.rcon_port and server.rcon_password is not None:
+        try:
+            tps_info = server_ops.query_tps(server)
+            if tps_info:
+                return {
+                    "online": True,
+                    "tps": tps_info.get("tps"),
+                    "mspt": tps_info.get("mspt"),
+                    "memory_used_mb": None,
+                    "memory_max_mb": None,
+                    "players_online": None,
+                    "players_max": None,
+                    "source": "rcon",
+                }
+        except Exception:
+            pass
+    return None
+
+
+async def _proxy_request(
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None = None,
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     url = f"{_botpool_base()}{path}"
     try:
         async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
-            resp = await client.request(method, url, json=payload, headers=_botpool_headers())
+            resp = await client.request(method, url, json=payload, params=params, headers=_botpool_headers())
     except httpx.HTTPError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -86,6 +135,8 @@ class SpawnBotsBody(BaseModel):
     login_password: str | None = Field(default=None, max_length=128)
     auto_command: str | None = Field(default=None, max_length=256)
     jitter: bool = True
+    activity: bool = True
+    activity_commands: list[str] = Field(default_factory=list)
     use_play_tickets: bool = True
     auto_create_accounts: bool = True
     auto_island: bool = True
@@ -101,35 +152,86 @@ class BroadcastChatBody(BaseModel):
 
 
 @router.get("", dependencies=[Depends(require_permission("bots.view"))])
-async def list_bots() -> dict[str, Any]:
+async def list_bots(
+    request: Request,
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, Any]:
+    slug, server = _resolve_current_server(request, session)
+    botpool_accounts = (
+        session.query(func.count(User.id)).filter(User.signup_source == "botpool").scalar() or 0
+    )
+    server_metrics = await asyncio.to_thread(_collect_server_metrics, session, server)
     try:
-        data = await _proxy_request("GET", "/api/bots")
+        data = await _proxy_request("GET", "/api/bots", params={"server_slug": slug})
         data["service_online"] = True
+        data["server_slug"] = slug
         data["presets"] = TARGET_PRESETS
+        data["server_metrics"] = server_metrics
+        data["botpool_accounts_count"] = int(botpool_accounts)
         return data
     except HTTPException as exc:
         if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
             return {
                 "service_online": False,
+                "server_slug": slug,
                 "active": 0,
+                "total_active": 0,
                 "max_bots": 50,
                 "rss_mb": 0.0,
                 "bots": [],
                 "presets": TARGET_PRESETS,
+                "server_metrics": server_metrics,
+                "botpool_accounts_count": int(botpool_accounts),
                 "detail": exc.detail,
             }
         raise
 
 
 @router.get("/schedule", dependencies=[Depends(require_permission("bots.view"))])
-async def get_bot_schedule() -> dict[str, Any]:
-    return bot_scheduler.get_snapshot()
+async def get_bot_schedule(
+    request: Request,
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, Any]:
+    slug, _ = _resolve_current_server(request, session)
+    return bot_scheduler.get_snapshot(slug)
 
 
 @router.put("/schedule", dependencies=[Depends(require_permission("bots.manage"))])
-async def update_bot_schedule(body: BotScheduleConfig) -> dict[str, Any]:
-    bot_scheduler.update_config(body)
-    return bot_scheduler.get_snapshot()
+async def update_bot_schedule(
+    body: BotScheduleConfig,
+    request: Request,
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, Any]:
+    slug, _ = _resolve_current_server(request, session)
+    bot_scheduler.update_config(slug, body)
+    return bot_scheduler.get_snapshot(slug)
+
+
+@router.delete("/accounts", dependencies=[Depends(require_permission("bots.manage"))])
+async def cleanup_bot_accounts(
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Delete inactive technical botpool accounts from DB (keeps currently online bots)."""
+    active_nicks: set[str] = set()
+    try:
+        cur = await _proxy_request("GET", "/api/bots")
+        active_nicks = {str(b.get("nick", "")).lower() for b in cur.get("bots", [])}
+    except HTTPException:
+        pass
+
+    users = session.query(User).filter(User.signup_source == "botpool").all()
+    deleted = 0
+    kept_online = 0
+    for u in users:
+        nick = (u.player_account.minecraft_nickname.lower() if u.player_account else "")
+        if nick and nick in active_nicks:
+            kept_online += 1
+            continue
+        session.delete(u)
+        deleted += 1
+    if deleted:
+        session.commit()
+    return {"ok": True, "deleted": deleted, "kept_online": kept_online}
 
 
 @router.post("/spawn", dependencies=[Depends(require_permission("bots.manage"))])
@@ -138,14 +240,18 @@ async def spawn_bots(
     request: Request,
     session: Annotated[Session, Depends(get_db_session)],
 ) -> dict[str, Any]:
+    slug, server = _resolve_current_server(request, session)
     issued_tickets: list[str] = []
     created_accounts: list[str] = []
     missing_accounts: list[str] = []
 
-    # Resolve target nickname list for both custom and prefix modes
     proxy_payload = body.model_dump(exclude={"use_play_tickets", "auto_create_accounts", "auto_island"})
-    if body.auto_island and body.port == 25570 and not proxy_payload.get("auto_command"):
+    proxy_payload["server_slug"] = slug
+    if body.auto_island and (slug == "skyblock" or body.port == 25570) and not proxy_payload.get("auto_command"):
         proxy_payload["auto_command"] = "/is create oneblock;/is home"
+    if body.activity and not proxy_payload.get("activity_commands") and (slug == "skyblock" or body.port == 25570):
+        proxy_payload["activity_commands"] = ["/bal", "/is level", "/quests"]
+
     target_nicks: list[str] = []
     if body.nicknames:
         for raw in body.nicknames[:50]:
@@ -170,13 +276,10 @@ async def spawn_bots(
             proxy_payload["nicknames"] = target_nicks
 
     if (body.use_play_tickets or body.auto_create_accounts) and target_nicks:
-        # Pick server_id matching target port (25570 -> skyblock), falling back to request server
-        target_server_id = None
-        if body.port == 25570:
+        target_server_id = server.id if server is not None else None
+        if target_server_id is None and body.port == 25570:
             sb = session.query(GameServer.id).filter(GameServer.slug == "skyblock").first()
             target_server_id = sb[0] if sb else None
-        if target_server_id is None:
-            target_server_id = request_server_id(request, session)
 
         if target_server_id is not None:
             ticket_svc = PlayTicketService(session, target_server_id)
@@ -215,13 +318,24 @@ async def spawn_bots(
 
 
 @router.post("/broadcast", dependencies=[Depends(require_permission("bots.manage"))])
-async def broadcast_chat(body: BroadcastChatBody) -> dict[str, Any]:
-    return await _proxy_request("POST", "/api/bots/broadcast", body.model_dump())
+async def broadcast_chat(
+    body: BroadcastChatBody,
+    request: Request,
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, Any]:
+    slug, _ = _resolve_current_server(request, session)
+    payload = body.model_dump()
+    payload["server_slug"] = slug
+    return await _proxy_request("POST", "/api/bots/broadcast", payload)
 
 
 @router.post("/stop-all", dependencies=[Depends(require_permission("bots.manage"))])
-async def stop_all_bots() -> dict[str, Any]:
-    return await _proxy_request("POST", "/api/bots/stop-all")
+async def stop_all_bots(
+    request: Request,
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, Any]:
+    slug, _ = _resolve_current_server(request, session)
+    return await _proxy_request("POST", "/api/bots/stop-all", {"server_slug": slug})
 
 
 @router.post("/{nick}/chat", dependencies=[Depends(require_permission("bots.manage"))])
@@ -240,7 +354,7 @@ async def sse_chat_stream(
     token: str = Query(default=""),
     server: str = Query(default=""),
 ) -> StreamingResponse:
-    """SSE chat stream (works through any HTTP/2 nginx proxy without WebSocket Upgrade)."""
+    """SSE chat stream filtered by server slug."""
     if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing token")
     try:
@@ -267,6 +381,7 @@ async def sse_chat_stream(
     ws_base = settings.botpool_url.rstrip("/").replace("http://", "ws://").replace("https://", "wss://")
     qs = urlencode({"secret": settings.botpool_secret}) if settings.botpool_secret else ""
     upstream_url = f"{ws_base}/api/ws/chat" + (f"?{qs}" if qs else "")
+    filter_slug = server.strip().lower()
 
     async def event_gen():
         yield ": connected\n\n"
@@ -276,6 +391,14 @@ async def sse_chat_stream(
                     try:
                         msg = await asyncio.wait_for(upstream.recv(), timeout=20.0)
                         if isinstance(msg, str):
+                            if filter_slug:
+                                try:
+                                    ev = json.loads(msg)
+                                    ev_slug = str(ev.get("server_slug") or "").lower()
+                                    if ev_slug and ev_slug != filter_slug:
+                                        continue
+                                except ValueError:
+                                    pass
                             yield f"data: {msg}\n\n"
                     except asyncio.TimeoutError:
                         yield ": ping\n\n"
@@ -300,7 +423,6 @@ async def ws_chat_proxy(
     token: str = Query(default=""),
     server: str = Query(default=""),
 ) -> None:
-    # Authenticate staff JWT + bots.view permission before accepting WS
     if not token:
         await websocket.close(code=4401)
         return
@@ -350,7 +472,7 @@ async def ws_chat_proxy(
 
             t1 = asyncio.create_task(from_upstream())
             t2 = asyncio.create_task(from_client())
-            done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+            _, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
             for p in pending:
                 p.cancel()
     except Exception:

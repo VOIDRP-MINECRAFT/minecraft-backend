@@ -1,9 +1,8 @@
-"""24/7 organic load-testing schedule controller for the local Rust bot pool.
+"""Per-server 24/7 organic load-testing schedule controller for the local Rust bot pool.
 
-Maintains a realistic diurnal player curve (e.g. 1-2 players at 04:00 MSK,
-gradual daytime growth, ~45-50 peak around 19:30 MSK with organic variance
-and periodic join/quit churn) while automatically provisioning test VoidRP
-accounts, legal consents, and launcher PlayTickets before each spawn.
+Each GameServer slug (e.g. "skyblock", "desert", ...) has its own independent
+schedule, nickname pool, diurnal curve, weekend boost, island/activity flags,
+and join/quit rotation state.
 """
 from __future__ import annotations
 
@@ -14,6 +13,7 @@ import math
 import random
 import secrets
 from collections import deque
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -37,7 +37,15 @@ from apps.api.app.services.play_ticket_service import PlayTicketService, PlayTic
 
 logger = logging.getLogger("voidrp.bot_scheduler")
 
-SCHEDULE_FILE = Path(__file__).resolve().parents[4] / "data" / "bot_schedule.json"
+DATA_DIR = Path(__file__).resolve().parents[4] / "data"
+SCHEDULES_FILE = DATA_DIR / "bot_schedules.json"
+LEGACY_SCHEDULE_FILE = DATA_DIR / "bot_schedule.json"
+
+DEFAULT_SERVER_PORTS = {
+    "skyblock": 25570,
+    "desert": 25565,
+    "mc_test": 25566,
+}
 
 
 def clean_mc_nick(raw: str) -> str:
@@ -133,13 +141,16 @@ class BotScheduleConfig(BaseModel):
     peak_time: str = Field(default="19:30", max_length=5)
     trough_time: str = Field(default="04:00", max_length=5)
     min_bots: int = Field(default=1, ge=0, le=50)
-    max_bots: int = Field(default=50, ge=1, le=50)
+    max_bots: int = Field(default=44, ge=1, le=50)
+    weekend_boost_pct: int = Field(default=15, ge=0, le=50)
     variance: int = Field(default=4, ge=0, le=15)
     churn_min_minutes: int = Field(default=3, ge=1, le=120)
     churn_max_minutes: int = Field(default=9, ge=1, le=180)
     nicknames: list[str] = Field(default_factory=list)
     prefix: str = Field(default="TestBot_", max_length=12)
     jitter: bool = True
+    activity: bool = True
+    activity_commands: list[str] = Field(default_factory=lambda: ["/bal", "/is level", "/quests"])
     use_play_tickets: bool = True
     auto_create_accounts: bool = True
     auto_island: bool = True
@@ -153,14 +164,27 @@ class BotScheduleConfig(BaseModel):
         return f"{mins // 60:02d}:{mins % 60:02d}"
 
 
-def compute_curve_base(cfg: BotScheduleConfig, minute_of_day: int) -> float:
+def default_config_for_server(server_slug: str) -> BotScheduleConfig:
+    slug = (server_slug or "skyblock").strip().lower()
+    is_sb = slug == "skyblock"
+    return BotScheduleConfig(
+        host="127.0.0.1",
+        port=DEFAULT_SERVER_PORTS.get(slug, 25570),
+        auto_island=is_sb,
+        activity_commands=["/bal", "/is level", "/quests"] if is_sb else [],
+    )
+
+
+def compute_curve_base(cfg: BotScheduleConfig, minute_of_day: int, *, is_weekend: bool = False) -> float:
     """Asymmetric smooth cosine curve from trough (e.g. 04:00) to peak (e.g. 19:30)."""
     peak_m = _parse_hhmm(cfg.peak_time, 19 * 60 + 30)
     trough_m = _parse_hhmm(cfg.trough_time, 4 * 60)
     lo = min(cfg.min_bots, cfg.max_bots)
-    hi = max(cfg.min_bots, cfg.max_bots)
-    # Keep the curve center slightly below max_bots when variance > 0 so peak
-    # organically fluctuates (e.g. 44..50) rather than flat-lining at 50.
+    hi_raw = max(cfg.min_bots, cfg.max_bots)
+    if is_weekend and cfg.weekend_boost_pct > 0:
+        hi = min(50, int(round(hi_raw * (1.0 + cfg.weekend_boost_pct / 100.0))))
+    else:
+        hi = hi_raw
     effective_hi = max(float(lo), float(hi) - min(cfg.variance * 0.55, (hi - lo) * 0.15))
 
     d_up = (peak_m - trough_m) % 1440
@@ -171,7 +195,6 @@ def compute_curve_base(cfg: BotScheduleConfig, minute_of_day: int) -> float:
     since_trough = (minute_of_day - trough_m) % 1440
     if since_trough <= d_up:
         u = since_trough / max(d_up, 1)
-        # Slightly steeper afternoon climb, gentler early morning
         shaped = u ** 1.18
         factor = 0.5 * (1.0 - math.cos(math.pi * shaped))
     else:
@@ -181,89 +204,121 @@ def compute_curve_base(cfg: BotScheduleConfig, minute_of_day: int) -> float:
     return lo + (effective_hi - lo) * factor
 
 
+@dataclass
+class _ServerRuntime:
+    drift: float = 0.0
+    next_drift_at: datetime = field(default_factory=datetime.now)
+    next_churn_at: datetime = field(default_factory=lambda: datetime.now() + timedelta(minutes=4))
+    recent_quits: dict[str, datetime] = field(default_factory=dict)
+    events: deque[dict[str, str]] = field(default_factory=lambda: deque(maxlen=25))
+    last_active: int = 0
+    last_target: int = 0
+
+
 class BotScheduler:
     def __init__(self) -> None:
-        self.config: BotScheduleConfig = self._load_config()
+        self.configs: dict[str, BotScheduleConfig] = self._load_configs()
+        self._rt: dict[str, _ServerRuntime] = {}
         self._task: asyncio.Task[None] | None = None
         self._wakeup = asyncio.Event()
-        self._drift: float = 0.0
-        self._next_drift_at: datetime = datetime.now()
-        self._next_churn_at: datetime = datetime.now() + timedelta(minutes=4)
-        self._recent_quits: dict[str, datetime] = {}  # nick_lower -> cooldown_until
-        self._events: deque[dict[str, str]] = deque(maxlen=25)
-        self._last_active: int = 0
-        self._last_target: int = 0
         self._pw_hash_cache: list[str] = []
 
-    def _load_config(self) -> BotScheduleConfig:
+    def _load_configs(self) -> dict[str, BotScheduleConfig]:
+        out: dict[str, BotScheduleConfig] = {}
         try:
-            if SCHEDULE_FILE.exists():
-                raw = json.loads(SCHEDULE_FILE.read_text(encoding="utf-8"))
-                return BotScheduleConfig.model_validate(raw)
+            if SCHEDULES_FILE.exists():
+                raw = json.loads(SCHEDULES_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for slug, item in raw.items():
+                        try:
+                            out[slug] = BotScheduleConfig.model_validate(item)
+                        except Exception:
+                            pass
+            elif LEGACY_SCHEDULE_FILE.exists():
+                raw = json.loads(LEGACY_SCHEDULE_FILE.read_text(encoding="utf-8"))
+                out["skyblock"] = BotScheduleConfig.model_validate(raw)
         except Exception as exc:
-            logger.warning("Failed to load bot_schedule.json: %s", exc)
-        return BotScheduleConfig()
+            logger.warning("Failed to load bot_schedules.json: %s", exc)
+        if "skyblock" not in out:
+            out["skyblock"] = default_config_for_server("skyblock")
+        return out
 
-    def _save_config(self) -> None:
+    def _save_configs(self) -> None:
         try:
-            SCHEDULE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            SCHEDULE_FILE.write_text(
-                json.dumps(self.config.model_dump(), ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            SCHEDULES_FILE.parent.mkdir(parents=True, exist_ok=True)
+            data = {slug: cfg.model_dump() for slug, cfg in self.configs.items()}
+            SCHEDULES_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception as exc:
-            logger.error("Failed to save bot_schedule.json: %s", exc)
+            logger.error("Failed to save bot_schedules.json: %s", exc)
 
-    def _tz(self) -> ZoneInfo:
+    def get_config(self, server_slug: str) -> BotScheduleConfig:
+        slug = (server_slug or "skyblock").strip().lower()
+        if slug not in self.configs:
+            self.configs[slug] = default_config_for_server(slug)
+        return self.configs[slug]
+
+    def _runtime(self, server_slug: str) -> _ServerRuntime:
+        slug = (server_slug or "skyblock").strip().lower()
+        if slug not in self._rt:
+            self._rt[slug] = _ServerRuntime()
+        return self._rt[slug]
+
+    def _tz(self, cfg: BotScheduleConfig) -> ZoneInfo:
         try:
-            return ZoneInfo(self.config.timezone)
+            return ZoneInfo(cfg.timezone)
         except Exception:
             return ZoneInfo("Europe/Moscow")
 
-    def _now_local(self) -> datetime:
-        return datetime.now(self._tz())
+    def _now_local(self, cfg: BotScheduleConfig) -> datetime:
+        return datetime.now(self._tz(cfg))
 
-    def _record_event(self, text: str) -> None:
-        ts = self._now_local().strftime("%H:%M:%S")
-        self._events.append({"ts": ts, "text": text})
+    def _record_event(self, slug: str, cfg: BotScheduleConfig, text: str) -> None:
+        ts = self._now_local(cfg).strftime("%H:%M:%S")
+        self._runtime(slug).events.append({"ts": ts, "text": text})
 
-    def update_config(self, new_cfg: BotScheduleConfig) -> BotScheduleConfig:
+    def update_config(self, server_slug: str, new_cfg: BotScheduleConfig) -> BotScheduleConfig:
+        slug = (server_slug or "skyblock").strip().lower()
         if new_cfg.churn_max_minutes < new_cfg.churn_min_minutes:
             new_cfg.churn_max_minutes = new_cfg.churn_min_minutes
         if new_cfg.max_bots < new_cfg.min_bots:
             new_cfg.max_bots = new_cfg.min_bots
-        was_enabled = self.config.enabled
-        self.config = new_cfg
-        self._save_config()
+        prev = self.configs.get(slug)
+        was_enabled = bool(prev and prev.enabled)
+        self.configs[slug] = new_cfg
+        self._save_configs()
+        rt = self._runtime(slug)
         if new_cfg.enabled and not was_enabled:
-            self._next_churn_at = datetime.now() + timedelta(
+            rt.next_churn_at = datetime.now() + timedelta(
                 minutes=random.uniform(new_cfg.churn_min_minutes, new_cfg.churn_max_minutes)
             )
-            self._record_event(f"Расписание 24/7 включено (пик {new_cfg.peak_time} до {new_cfg.max_bots})")
+            self._record_event(slug, new_cfg, f"Расписание 24/7 включено ({slug}, пик {new_cfg.peak_time} до {new_cfg.max_bots})")
         elif not new_cfg.enabled and was_enabled:
-            self._record_event("Расписание 24/7 остановлено")
+            self._record_event(slug, new_cfg, f"Расписание 24/7 остановлено ({slug})")
         self._wakeup.set()
-        return self.config
+        return new_cfg
 
-    def current_target(self) -> int:
-        now = self._now_local()
+    def current_target(self, server_slug: str) -> int:
+        slug = (server_slug or "skyblock").strip().lower()
+        cfg = self.get_config(slug)
+        rt = self._runtime(slug)
+        now = self._now_local(cfg)
         minute = now.hour * 60 + now.minute
-        base = compute_curve_base(self.config, minute)
-        lo = min(self.config.min_bots, self.config.max_bots)
-        hi = max(self.config.min_bots, self.config.max_bots)
-        # Scale variance gently with current curve level: at night (1-2 bots)
-        # keep swing within [0, +1], near peak allow full ±variance.
+        is_weekend = now.weekday() >= 5
+        base = compute_curve_base(cfg, minute, is_weekend=is_weekend)
+        lo = min(cfg.min_bots, cfg.max_bots)
+        hi_raw = max(cfg.min_bots, cfg.max_bots)
+        hi = min(50, int(round(hi_raw * (1.0 + cfg.weekend_boost_pct / 100.0)))) if (is_weekend and cfg.weekend_boost_pct > 0) else hi_raw
+
         span = max(hi - lo, 1)
         ratio = max(0.0, min(1.0, (base - lo) / span))
         if ratio < 0.12:
-            # Night mode (e.g. 04:00): allow 1..2 naturally
-            eff_drift = 1.0 if self._drift > 0.25 else 0.0
+            eff_drift = 1.0 if rt.drift > 0.25 else 0.0
         else:
-            eff_drift = self._drift * (0.35 + 0.65 * ratio)
+            eff_drift = rt.drift * (0.35 + 0.65 * ratio)
         target = int(round(base + eff_drift))
         return max(lo, min(hi, target))
 
-    def build_curve_preview(self) -> list[dict[str, Any]]:
+    def build_curve_preview(self, cfg: BotScheduleConfig) -> list[dict[str, Any]]:
         points = []
         for slot in range(48):
             m = slot * 30
@@ -271,26 +326,32 @@ class BotScheduler:
                 {
                     "time": f"{m // 60:02d}:{m % 60:02d}",
                     "minutes": m,
-                    "target": round(compute_curve_base(self.config, m), 1),
+                    "target": round(compute_curve_base(cfg, m, is_weekend=False), 1),
+                    "weekend_target": round(compute_curve_base(cfg, m, is_weekend=True), 1),
                 }
             )
         return points
 
-    def get_snapshot(self) -> dict[str, Any]:
-        now_local = self._now_local()
-        churn_in = max(0, int((self._next_churn_at - datetime.now()).total_seconds()))
+    def get_snapshot(self, server_slug: str) -> dict[str, Any]:
+        slug = (server_slug or "skyblock").strip().lower()
+        cfg = self.get_config(slug)
+        rt = self._runtime(slug)
+        now_local = self._now_local(cfg)
+        churn_in = max(0, int((rt.next_churn_at - datetime.now()).total_seconds()))
         return {
-            "config": self.config.model_dump(),
+            "server_slug": slug,
+            "config": cfg.model_dump(),
             "status": {
                 "now_local": now_local.strftime("%H:%M"),
                 "now_minutes": now_local.hour * 60 + now_local.minute,
-                "timezone": self.config.timezone,
-                "target_now": self.current_target(),
-                "active_now": self._last_active,
-                "next_churn_in_sec": churn_in if self.config.enabled else 0,
-                "recent_events": list(self._events),
+                "is_weekend": now_local.weekday() >= 5,
+                "timezone": cfg.timezone,
+                "target_now": self.current_target(slug),
+                "active_now": rt.last_active,
+                "next_churn_in_sec": churn_in if cfg.enabled else 0,
+                "recent_events": list(rt.events),
             },
-            "curve": self.build_curve_preview(),
+            "curve": self.build_curve_preview(cfg),
         }
 
     def start(self) -> None:
@@ -312,18 +373,17 @@ class BotScheduler:
     def _botpool_base(self) -> str:
         return get_settings().botpool_url.rstrip("/")
 
-    def _build_candidate_pool(self) -> list[str]:
+    def _build_candidate_pool(self, cfg: BotScheduleConfig) -> list[str]:
         pool: list[str] = []
         seen: set[str] = set()
-        for raw in self.config.nicknames:
+        for raw in cfg.nicknames:
             nick = clean_mc_nick(raw)
             if len(nick) >= 2 and nick.lower() not in seen:
                 seen.add(nick.lower())
                 pool.append(nick)
 
-        # Ensure enough reserve nicknames for smooth rotation
-        need = max(self.config.max_bots + 15, 65)
-        prefix = "".join(c for c in self.config.prefix if (c.isascii() and c.isalnum()) or c == "_")[:12] or "TestBot_"
+        need = max(cfg.max_bots + 15, 65)
+        prefix = "".join(c for c in cfg.prefix if (c.isascii() and c.isalnum()) or c == "_")[:12] or "TestBot_"
         idx = 1
         while len(pool) < need and idx < 999:
             cand = f"{prefix}{idx:02d}"
@@ -333,25 +393,26 @@ class BotScheduler:
                 pool.append(cand)
         return pool
 
-    def _step_drift(self) -> None:
+    def _step_drift(self, slug: str, cfg: BotScheduleConfig) -> None:
+        rt = self._runtime(slug)
         now = datetime.now()
-        if now < self._next_drift_at:
+        if now < rt.next_drift_at:
             return
-        v = float(self.config.variance)
+        v = float(cfg.variance)
         if v <= 0:
-            self._drift = 0.0
+            rt.drift = 0.0
         else:
-            # Mean-reverting random walk so online fluctuates organically
             step = random.choice([-1.0, -0.5, 0.0, 0.5, 1.0])
-            self._drift = max(-v, min(v, self._drift * 0.78 + step))
-        self._next_drift_at = now + timedelta(minutes=random.uniform(2.0, 5.5))
+            rt.drift = max(-v, min(v, rt.drift * 0.78 + step))
+        rt.next_drift_at = now + timedelta(minutes=random.uniform(2.0, 5.5))
 
-    def _prepare_accounts_and_tickets(self, nicks: list[str]) -> None:
-        if not nicks or (not self.config.use_play_tickets and not self.config.auto_create_accounts):
+    def _prepare_accounts_and_tickets(self, slug: str, cfg: BotScheduleConfig, nicks: list[str]) -> None:
+        if not nicks or (not cfg.use_play_tickets and not cfg.auto_create_accounts):
             return
         with SessionLocal() as session:
-            target_server_id = None
-            if self.config.port == 25570:
+            row = session.query(GameServer.id).filter(GameServer.slug == slug).first()
+            target_server_id = row[0] if row else None
+            if target_server_id is None and cfg.port == 25570:
                 row = session.query(GameServer.id).filter(GameServer.slug == "skyblock").first()
                 target_server_id = row[0] if row else None
             if target_server_id is None:
@@ -365,13 +426,13 @@ class BotScheduler:
                 user, _ = get_or_create_bot_user(
                     session,
                     nick,
-                    auto_create=self.config.auto_create_accounts,
+                    auto_create=cfg.auto_create_accounts,
                     target_server_id=target_server_id,
                     pw_hash_cache=self._pw_hash_cache,
                 )
                 if user is None:
                     continue
-                if self.config.use_play_tickets:
+                if cfg.use_play_tickets:
                     try:
                         ticket_svc.issue_for_user(
                             user=user,
@@ -382,57 +443,57 @@ class BotScheduler:
                     except PlayTicketValidationError:
                         pass
 
-    async def _tick(self) -> None:
-        if not self.config.enabled:
-            return
-
-        self._step_drift()
-        target = self.current_target()
-        self._last_target = target
+    async def _tick_server(self, slug: str, cfg: BotScheduleConfig) -> None:
+        self._step_drift(slug, cfg)
+        rt = self._runtime(slug)
+        target = self.current_target(slug)
+        rt.last_target = target
 
         base = self._botpool_base()
         headers = self._botpool_headers()
         async with httpx.AsyncClient(timeout=8.0, trust_env=False) as client:
-            resp = await client.get(f"{base}/api/bots", headers=headers)
+            resp = await client.get(f"{base}/api/bots", params={"server_slug": slug}, headers=headers)
             if resp.status_code >= 400:
                 return
             data = resp.json()
             bots = data.get("bots") or []
             active_nicks = {str(b.get("nick", "")).lower(): b for b in bots}
             active_count = len(bots)
-            self._last_active = active_count
+            rt.last_active = active_count
 
             now = datetime.now()
-            # Clean expired quit cooldowns
-            self._recent_quits = {k: v for k, v in self._recent_quits.items() if v > now}
+            rt.recent_quits = {k: v for k, v in rt.recent_quits.items() if v > now}
 
             if active_count < target:
                 diff = target - active_count
                 step = 2 if diff >= 8 else 1
-                pool = self._build_candidate_pool()
+                pool = self._build_candidate_pool(cfg)
                 available = [
                     n for n in pool
-                    if n.lower() not in active_nicks and n.lower() not in self._recent_quits
+                    if n.lower() not in active_nicks and n.lower() not in rt.recent_quits
                 ]
                 if len(available) < step:
                     available = [n for n in pool if n.lower() not in active_nicks]
                 if not available:
                     return
                 chosen = random.sample(available, k=min(step, len(available)))
-                await asyncio.to_thread(self._prepare_accounts_and_tickets, chosen)
+                await asyncio.to_thread(self._prepare_accounts_and_tickets, slug, cfg, chosen)
                 spawn_payload: dict[str, Any] = {
+                    "server_slug": slug,
                     "nicknames": chosen,
-                    "host": self.config.host,
-                    "port": self.config.port,
+                    "host": cfg.host,
+                    "port": cfg.port,
                     "delay_ms": random.randint(450, 1400),
-                    "jitter": self.config.jitter,
+                    "jitter": cfg.jitter,
+                    "activity": cfg.activity,
+                    "activity_commands": cfg.activity_commands,
                 }
-                if self.config.auto_island and self.config.port == 25570:
+                if cfg.auto_island and (slug == "skyblock" or cfg.port == 25570):
                     mode = "oneblock" if random.random() < 0.7 else "classic"
                     spawn_payload["auto_command"] = f"/is create {mode};/is home"
                 s_resp = await client.post(f"{base}/api/bots/spawn", json=spawn_payload, headers=headers)
                 if s_resp.status_code < 400:
-                    self._record_event(f"+ Зашли: {', '.join(chosen)} (цель {target})")
+                    self._record_event(slug, cfg, f"+ Зашли: {', '.join(chosen)} (цель {target})")
                 return
 
             if active_count > target:
@@ -447,37 +508,40 @@ class BotScheduler:
                     if not nick:
                         continue
                     await client.post(f"{base}/api/bots/{nick}/kick", headers=headers)
-                    self._recent_quits[nick.lower()] = now + timedelta(minutes=12)
+                    rt.recent_quits[nick.lower()] = now + timedelta(minutes=12)
                     kicked.append(nick)
                 if kicked:
-                    self._record_event(f"− Вышли: {', '.join(kicked)} (цель {target})")
+                    self._record_event(slug, cfg, f"− Вышли: {', '.join(kicked)} (цель {target})")
                 return
 
-            # active_count == target: perform rare natural join/quit churn
-            if active_count > 0 and now >= self._next_churn_at:
+            if active_count > 0 and now >= rt.next_churn_at:
                 non_obs = [b for b in bots if not b.get("is_observer")]
                 victim = random.choice(non_obs or bots)
                 nick = str(victim.get("nick", ""))
                 if nick:
                     await client.post(f"{base}/api/bots/{nick}/kick", headers=headers)
-                    self._recent_quits[nick.lower()] = now + timedelta(minutes=15)
-                    self._record_event(f"↻ Ротация: вышел {nick} (скоро зайдёт другой)")
-                self._next_churn_at = now + timedelta(
-                    minutes=random.uniform(self.config.churn_min_minutes, self.config.churn_max_minutes)
+                    rt.recent_quits[nick.lower()] = now + timedelta(minutes=15)
+                    self._record_event(slug, cfg, f"↻ Ротация: вышел {nick} (скоро зайдёт другой)")
+                rt.next_churn_at = now + timedelta(
+                    minutes=random.uniform(cfg.churn_min_minutes, cfg.churn_max_minutes)
                 )
 
     async def _loop(self) -> None:
-        logger.info("BotScheduler background loop started (enabled=%s)", self.config.enabled)
+        logger.info("BotScheduler per-server background loop started")
         while True:
-            try:
-                await self._tick()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning("BotScheduler tick error: %s", exc)
+            any_enabled = False
+            for slug, cfg in list(self.configs.items()):
+                if not cfg.enabled:
+                    continue
+                any_enabled = True
+                try:
+                    await self._tick_server(slug, cfg)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("BotScheduler tick error (%s): %s", slug, exc)
 
-            # Randomised tick interval (14-26s) for natural timing
-            wait_sec = random.uniform(14.0, 26.0) if self.config.enabled else 30.0
+            wait_sec = random.uniform(14.0, 26.0) if any_enabled else 30.0
             self._wakeup.clear()
             try:
                 await asyncio.wait_for(self._wakeup.wait(), timeout=wait_sec)
