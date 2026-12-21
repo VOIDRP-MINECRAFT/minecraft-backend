@@ -240,15 +240,20 @@ async def get_metrika_stats() -> dict:
     date2 = now.strftime("%Y-%m-%d")
     date1 = (now - timedelta(days=30)).strftime("%Y-%m-%d")
 
-    async with httpx.AsyncClient(timeout=10) as client:
-        resp = await metrika_svc.metrika_get(
-            client,
-            {
-                "metrics": "ym:s:visits,ym:s:users,ym:s:pageviews,ym:s:bounceRate",
-                "date1": date1,
-                "date2": date2,
-            },
-        )
+    try:
+        async with httpx.AsyncClient(timeout=12) as client:
+            resp = await metrika_svc.metrika_get(
+                client,
+                {
+                    "metrics": "ym:s:visits,ym:s:users,ym:s:pageviews,ym:s:bounceRate",
+                    "date1": date1,
+                    "date2": date2,
+                },
+            )
+    except httpx.TimeoutException:
+        raise HTTPException(status_code=504, detail="Metrika API timeout")
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Metrika API network error: {exc.__class__.__name__}")
 
     if resp.status_code != 200:
         raise HTTPException(status_code=502, detail="Metrika API error")

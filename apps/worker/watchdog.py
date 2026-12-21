@@ -148,12 +148,29 @@ def check(session: Session, server: GameServer, wd: ServerWatchdog) -> None:
         return
 
     up = uptime_seconds(pid) or 0
-    try:
-        server_ops.rcon_command(server, "list", timeout=10)
-        answered = True
-    except Exception as exc:  # noqa: BLE001 — any failure to answer is what we watch for
-        answered = False
-        state["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
+    if not getattr(server, "rcon_port", None) or not getattr(server, "rcon_password", None):
+        # Service without RCON (e.g. Velocity proxy, PicoLimbo, Votifier bridge):
+        # systemd unit is active & PID is alive; verify TCP listen port if configured.
+        tcp_port = getattr(server, "status_port", None) or getattr(server, "port", None)
+        if tcp_port:
+            import socket
+            try:
+                with socket.create_connection((getattr(server, "status_host", None) or "127.0.0.1", int(tcp_port)), timeout=4):
+                    answered = True
+            except OSError as exc:
+                answered = False
+                state["last_error"] = f"TCP :{tcp_port}: {exc}"[:300]
+        else:
+            answered = True
+    else:
+        try:
+            server_ops.rcon_command(server, "list", timeout=10)
+            answered = True
+        except server_ops.RconNotConfigured:
+            answered = True
+        except Exception as exc:  # noqa: BLE001 — any failure to answer is what we watch for
+            answered = False
+            state["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
 
     if answered:
         if state.get("restarted_at"):

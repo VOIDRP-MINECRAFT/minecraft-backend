@@ -43,7 +43,7 @@ LEGACY_SCHEDULE_FILE = DATA_DIR / "bot_schedule.json"
 
 DEFAULT_SERVER_PORTS = {
     "skyblock": 25570,
-    "desert": 25565,
+    "desert": 25575,
     "mc_test": 25566,
 }
 
