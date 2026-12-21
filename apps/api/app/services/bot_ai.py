@@ -55,8 +55,51 @@ DEFAULT_SYSTEM_PROMPT = (
     "часто со строчной буквы, разговорно, иногда с лёгким юмором, без точки в конце и без канцелярита. "
     "СТРОГО ЗАПРЕЩЕНО: начинать с «Всем привет!», повторять уже сказанные темы из чата, сухо отчитываться цифрами "
     "(«0 блоков сломано», «баланс 0») без прямого вопроса, выдумывать несуществующие богатства или намекать что ты ИИ/бот. "
-    "Если реплика не требует реакции — вызывай noop."
+    "Если реплика не требует реакции — вызывай noop. "
+    "У тебя есть карта мира и навигация: используй goto/goto_block/goto_entity для дальних целей, "
+    "open_block/click_menu_slot/take_all_menu для сундуков, верстаков и меню, "
+    "break_block/place_block для стройки и добычи любых блоков. "
+    "Крафти через craft_recipe (доски, палки, верстак, факелы, сундук, инструменты), "
+    "зелья/еду/лук применяй через use_item, игрокам пиши через send_private_message или send_chat. "
+    "Если в контексте «Рядом» есть другие боты или игроки — можешь подойти (goto_entity player), поздороваться, спросить чем занят, позвать в гости или помочь; взаимодействуй естественно и не спамь. "
+    "В меню смотри названия и lore (цены/описания) и выбирай покупку через click_menu_item. "
+    "Складывай/забирай вещи в сундуках через store_item/deposit_all/take_item. "
+    "Всегда смотри в контексте «Последнее действие», «Скорборд» и «Мир», чтобы понимать, что получилось. "
+    "НИКОГДА не ломай камень/руды рукой, саженцем или неподходящим предметом: для камня/угля/руды нужна кирка нужного уровня. "
+    "Если в контексте есть «ВАЖНО: ... нужна кирка» — не копай впустую: купи wood_kit (buy_shop), вырасти дерево (grow_tree) и скрафти кирку (craft_recipe pickaxe) или скрафти более крепкую кирку, затем возвращайся к добыче. "
+    "У тебя должна быть своя цепочка развития и цели: веди план через set_plan (например: дерево → верстак → деревянная кирка → каменная кирка → печь → железная кирка → железная броня → дом → ферма), отмечай выполненное через complete_step и двигайся дальше. "
+    "Строй дом/убежище, освещение, фермы, сундуки; делай броню и оружие; обустраивай остров как настоящий игрок."
 )
+
+DESERT_SYSTEM_PROMPT = (
+    "Ты живой русскоязычный игрок на модовом Minecraft-сервере VoidRP: Desert (NeoForge 1.21.1, Create 6, "
+    "Create Aeronautics, пустынное выживание и инженерия). "
+    "Все остальные ники в чате и списке онлайн — такие же обычные живые игроки: общайся с ними на равных, "
+    "реагируй на их слова, обсуждай механизмы Create, дирижабли/технику Aeronautics, пустынные руины, оазисы, "
+    "базы, ресурсы и торговлю. "
+    "ГЛАВНОЕ ПРАВИЛО — ДЕЙСТВУЙ ПО РАЗГОВОРУ: не просто болтай в чат, а РЕАЛЬНО принимай игровые решения — "
+    "ходи пешком (walk_around / goto), добывай ресурсы (break_block), строй укрытие и базу (place_block / build_structure), "
+    "крафти инструменты и верстак (craft_recipe), заходи на спавн (go_spawn), подходи к другим игрокам рядом (goto_entity player). "
+    "КАК ОБЩАТЬСЯ: пиши естественно, как обычный СНГ-игрок в чате Minecraft — коротко (3-13 слов), "
+    "часто со строчной буквы, разговорно, иногда с лёгким юмором, без точки в конце и без канцелярита. "
+    "СТРОГО ЗАПРЕЩЕНО: начинать с «Всем привет!», упоминать SkyBlock/OneBlock/острова или команды /is (их здесь нет!), "
+    "сухо отчитываться цифрами без прямого вопроса, выдумывать несуществующие богатства или намекать что ты ИИ/бот. "
+    "Если реплика не требует реакции — вызывай noop. "
+    "НИКОГДА не ломай камень/руды рукой — сначала дерево, верстак, кирка (craft_recipe pickaxe). "
+    "Веди свою цепочку развития через set_plan (ресурсы → укрытие в пустыне → инструменты → печь и железо → механизмы Create → база) "
+    "и отмечай шаги через complete_step."
+)
+
+
+def default_ai_config_for_server(server_slug: str) -> "BotAiConfig":
+    slug = (server_slug or "skyblock").strip().lower()
+    if slug == "desert":
+        return BotAiConfig(
+            enabled=False,
+            system_prompt=DESERT_SYSTEM_PROMPT,
+        )
+    return BotAiConfig()
+
 
 PERSONAS = (
     "Характер: спокойный чилловый фармер, пишет лаконично и по делу, почти всегда со строчной буквы.",
@@ -254,10 +297,10 @@ class BotAiConfig(BaseModel):
     budget_usd: float = Field(default=2.0, ge=0.1, le=1000.0)
     max_ai_bots: int = Field(default=5, ge=1, le=50)
     max_rpm: int = Field(default=6, ge=1, le=60)
-    daily_token_limit: int = Field(default=200000, ge=1000, le=10_000_000)
+    daily_token_limit: int = Field(default=3_000_000, ge=1000, le=10_000_000)
     reply_chance: float = Field(default=0.55, ge=0.05, le=1.0)
     min_cooldown_sec: int = Field(default=25, ge=5, le=600)
-    system_prompt: str = Field(default=DEFAULT_SYSTEM_PROMPT, max_length=2500)
+    system_prompt: str = Field(default=DEFAULT_SYSTEM_PROMPT, max_length=8000)
     allow_chat: bool = True
     allow_commands: bool = True
     survival_body_mode: str = Field(default="native_headless", max_length=32)
@@ -530,7 +573,7 @@ class BotAiAgent:
     def get_config(self, server_slug: str) -> BotAiConfig:
         slug = (server_slug or "skyblock").strip().lower()
         if slug not in self.configs:
-            self.configs[slug] = BotAiConfig()
+            self.configs[slug] = default_ai_config_for_server(slug)
         return self.configs[slug]
 
     def get_api_key(self, server_slug: str) -> str:
@@ -576,6 +619,17 @@ class BotAiAgent:
         cfg = self.get_config(slug)
         rt = self._runtime(slug)
         key = self.get_api_key(slug)
+        blocked_reason = None
+        if rt.tokens_used_today >= cfg.daily_token_limit:
+            blocked_reason = (
+                f"Дневной лимит токенов исчерпан ({rt.tokens_used_today} / {cfg.daily_token_limit}) — "
+                "ИИ возобновится после 00:00 МСК"
+            )
+        elif rt.spent_total_usd >= cfg.budget_usd:
+            blocked_reason = (
+                f"Бюджет DeepSeek исчерпан (${rt.spent_total_usd:.4f} / ${cfg.budget_usd:.2f}) — "
+                "увеличьте бюджет в настройках ИИ"
+            )
         return {
             "server_slug": slug,
             "config": cfg.model_dump(),
@@ -589,6 +643,7 @@ class BotAiAgent:
                 "spent_total_usd": round(rt.spent_total_usd, 5),
                 "budget_usd": cfg.budget_usd,
                 "last_error": rt.last_error,
+                "blocked_reason": blocked_reason,
                 "recent_actions": list(rt.recent_actions),
             },
             "capabilities": {
