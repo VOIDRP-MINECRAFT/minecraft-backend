@@ -127,7 +127,8 @@ def last_payments(
     try:
         payments = service.get_last_payments()
     except EasyDonateError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=exc.message)
+        logger.warning("EasyDonate last_payments degraded: %s", exc.message)
+        return []
     if not isinstance(payments, list):
         return payments
     visible = _visible_buyers(db)
@@ -153,7 +154,8 @@ def top_donors(
     try:
         top = service.get_top_donors(limit=50)
     except EasyDonateError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=exc.message)
+        logger.warning("EasyDonate top_donors degraded: %s", exc.message)
+        return []
     visible = _visible_buyers(db)
     return [row for row in top if str(row.get("nickname") or "").lower() in visible][:8]
 
@@ -173,7 +175,7 @@ def create_payment(
         )
     nickname = current_user.player_account.minecraft_nickname
     settings = get_settings()
-    success_url = f"{settings.website_base_url}/shop?success=1"
+    success_url = f"{settings.website_base_url}/shop?returned=1"
     try:
         result = service.create_payment(
             customer=nickname,

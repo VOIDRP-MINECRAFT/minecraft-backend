@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 
 SITE_LOGIN_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]{3,32}$")
-MINECRAFT_NICKNAME_PATTERN = re.compile(r"^[a-zA-Z0-9_]{3,16}$")
+MINECRAFT_NICKNAME_PATTERN = re.compile(r"^(?:\.[a-zA-Z0-9_]{2,15}|[a-zA-Z0-9_]{3,16})$")
 
 
 def normalize_email(value: str) -> str:

@@ -92,6 +92,12 @@ class PlayerSkinService:
                 if (width, height) not in _ALLOWED_DIMENSIONS:
                     raise PlayerSkinValidationError("Размер скина должен быть 64x64 или 64x32.")
                 skin_sheet = source_image.convert("RGBA")
+                if (width, height) == (64, 32):
+                    skin_sheet = self._upgrade_legacy_64x32(skin_sheet)
+                    width, height = 64, 64
+                    buf = BytesIO()
+                    skin_sheet.save(buf, format="PNG", optimize=True)
+                    raw = buf.getvalue()
         except UnidentifiedImageError as exc:
             raise PlayerSkinValidationError("Файл не распознан как изображение PNG.") from exc
 
@@ -203,6 +209,33 @@ class PlayerSkinService:
                 absolute.unlink()
         except OSError:
             pass
+
+    @staticmethod
+    def _upgrade_legacy_64x32(img: Image.Image) -> Image.Image:
+        """Convert legacy 64x32 Minecraft skin into modern 64x64 layout so Java, Bedrock (Geyser)
+        and MineSkin all render it cleanly without falling back to a default skin."""
+        out = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        out.paste(img, (0, 0))
+
+        def mirror_copy(src_box: tuple[int, int, int, int], dst_xy: tuple[int, int]) -> None:
+            out.paste(ImageOps.mirror(img.crop(src_box)), dst_xy)
+
+        # Right leg -> Left leg
+        mirror_copy((4, 16, 8, 20), (20, 48))   # top
+        mirror_copy((8, 16, 12, 20), (24, 48))  # bottom
+        mirror_copy((8, 20, 12, 32), (16, 52))  # outer
+        mirror_copy((4, 20, 8, 32), (20, 52))   # front
+        mirror_copy((0, 20, 4, 32), (24, 52))   # inner
+        mirror_copy((12, 20, 16, 32), (28, 52)) # back
+
+        # Right arm -> Left arm
+        mirror_copy((44, 16, 48, 20), (36, 48)) # top
+        mirror_copy((48, 16, 52, 20), (40, 48)) # bottom
+        mirror_copy((48, 20, 52, 32), (32, 52)) # outer
+        mirror_copy((44, 20, 48, 32), (36, 52)) # front
+        mirror_copy((40, 20, 44, 32), (40, 52)) # inner
+        mirror_copy((52, 20, 56, 32), (44, 52)) # back
+        return out
 
     def _build_head_preview(self, image: Image.Image) -> Image.Image:
         size = int(getattr(self.settings, "player_skin_head_preview_size", 256))

@@ -197,6 +197,21 @@ async def list_bots(
         raise
 
 
+@router.get("/neuro", dependencies=[Depends(require_permission("bots.view"))])
+async def get_bots_neuro(
+    request: Request,
+    session: Annotated[Session, Depends(get_db_session)],
+) -> dict[str, Any]:
+    """Per-bot neural telemetry: goals, plans, decisions, tool calls and interactions."""
+    slug, _ = _resolve_current_server(request, session)
+    try:
+        return await _proxy_request("GET", "/api/neuro", params={"server_slug": slug})
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+            return {"server_slug": slug, "generated_at": "", "default_plan": [], "bots": [], "detail": exc.detail}
+        raise
+
+
 @router.get("/schedule", dependencies=[Depends(require_permission("bots.view"))])
 async def get_bot_schedule(
     request: Request,

@@ -25,8 +25,10 @@ flowchart LR
     LAUNCH["🚀 Лаунчер"]
     WEB["🖥️ WebGUI в игре<br/>void-rp.ru/game-ui/*"]
     subgraph SRV["Игровые серверы"]
-        MOD["🏰 VoidRP · моды и плагины"]
-        VAN["🌱 Origins · плагины"]
+        CLS["⚔️ Clasic Shkololo · 1.8–26.4 + Bedrock"]
+        SKY["🏝️ SkyBlock & OneBlock · 26.4"]
+        DES["🏜️ VoidRP: Desert · NeoForge 1.21.1"]
+        HUB["☁️ Sky Hub & Velocity Proxy"]
     end
     subgraph API["minecraft-backend · api.void-rp.ru/api/v1"]
         APP["FastAPI"]
@@ -39,8 +41,10 @@ flowchart LR
     SITE -- "JWT" --> APP
     LAUNCH -- "JWT · play-ticket" --> APP
     WEB -- "webgui_token (HMAC)" --> APP
-    MOD -- "X-Game-Auth-Secret" --> APP
-    VAN -- "X-Game-Auth-Secret" --> APP
+    CLS -- "X-Game-Auth-Secret" --> APP
+    SKY -- "X-Game-Auth-Secret" --> APP
+    DES -- "X-Game-Auth-Secret" --> APP
+    HUB -- "GET /servers · skins" --> APP
     APP --> PG
     APP --> RD
     TG --> APP
@@ -55,7 +59,8 @@ flowchart LR
 |---|---|---|
 | 🔐 **Аккаунты** | Регистрация, JWT access + opaque refresh, профили, соцсети, рефералы, привязка Telegram | `auth`, `account`, `profiles`, `social`, `referrals`, `profile_telegram` |
 | 📜 **Согласия** | Оферта, согласие на ПДн, согласие на распространение; без актуальных документов не выдаётся play-ticket | `consents` |
-| 🎫 **Вход в игру** | Play-ticket для модового сервера, вход и регистрация окнами Minecraft на плагинных серверах, скины | `play_ticket`, `server_auth`, `game_auth` |
+| 🎫 **Вход и скины** | Play-ticket, вход окнами/чатом (`VoidRpAuth`), поддержка ников **Bedrock (`.nick`)**, авто-конвертация скинов `64×32 → 64×64` + подпись MineSkin | `play_ticket`, `server_auth`, `game_auth`, `player_skin_service` |
+| 💳 **Донат-магазин** | Мультисерверный EasyDonate (API v0 `POST /v0/payments/create` + свой `Shop-Key` на сервер, промокоды, вебхуки, тихая деградация виджетов) | `donate`, `easydonate_service` |
 | 🌍 **Мультисервер** | Каталог серверов, live-пинг, авто-провижининг путей пака, флаги разделов `features` | `servers`, `admin_servers` |
 | 🏛️ **Нации** | Нации, альянсы, казна, исследования, сезоны, статистика, проверки территории | `nations`, `alliances`, `nation_stats`, `game_sync_*` |
 | 💹 **Экономика** | Динамические цены, рынок игроков и рынок наций, Void Coins, апгрейдер | `economy_market`, `player_market`, `market_public`, `game_sync_void_coins` |

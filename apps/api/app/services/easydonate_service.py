@@ -135,19 +135,43 @@ class EasyDonateService:
         coupon: str | None = None,
         success_url: str | None = None,
     ) -> dict:
-        import json as _json
-        params: dict = {
-            "customer": customer,
-            "server_id": self._server_id,
-            "products": _json.dumps(products, separators=(",", ":")),
+        if not self._key:
+            raise EasyDonateError(404, "Donations are not set up for this server")
+        if self._server_id is None:
+            raise EasyDonateError(400, "Server ID is not configured for EasyDonate")
+        if not email:
+            raise EasyDonateError(400, "Для оплаты требуется email в профиле аккаунта")
+        body: dict = {
+            "username": customer,
+            "server_id": int(self._server_id),
+            "products": [{"id": int(pid), "quantity": int(qty)} for pid, qty in products.items()],
+            "email": email,
+            "lang": "ru",
         }
-        if email:
-            params["email"] = email
         if coupon:
-            params["coupon"] = coupon
+            body["promocode"] = coupon
         if success_url:
-            params["success_url"] = success_url
-        return self._get("/shop/payment/create", params=params)
+            body["return_url"] = success_url
+        headers = {**_HEADERS, "X-Shop-Key": self._key, "Content-Type": "application/json"}
+        try:
+            with httpx.Client(timeout=10) as client:
+                r = client.post("https://api.easydonate.ru/v0/payments/create", headers=headers, json=body)
+        except httpx.HTTPError as exc:
+            logger.warning("EasyDonate v0 payment create unreachable: %s", exc)
+            raise EasyDonateError(0, "EasyDonate не отвечает — попробуйте через минуту")
+        if r.status_code == 429:
+            raise EasyDonateError(429, "EasyDonate: слишком много запросов. Попробуйте позже.")
+        try:
+            data = r.json()
+        except ValueError:
+            raise EasyDonateError(r.status_code, f"EasyDonate ответил не JSON (HTTP {r.status_code})")
+        if not data.get("success"):
+            err = data.get("error") if isinstance(data.get("error"), dict) else {}
+            msg = err.get("message") or data.get("message") or str(data)
+            code = err.get("code") or r.status_code
+            logger.error("EasyDonate v0 payment error code=%s msg=%s", code, msg)
+            raise EasyDonateError(r.status_code, str(msg))
+        return data.get("data") or {}
 
     @staticmethod
     def _strip_payment_pii(payments: list) -> list:
