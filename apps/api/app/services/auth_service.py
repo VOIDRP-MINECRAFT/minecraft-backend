@@ -81,6 +81,7 @@ class AuthService:
         email: str,
         password: str,
         referral_code: str | None = None,
+        send_verification_email: bool = True,
     ) -> tuple[User, PlayerAccount]:
         login_raw, login_normalized = normalize_site_login(site_login)
         nickname_raw, nickname_normalized = normalize_minecraft_nickname(minecraft_nickname)
@@ -88,7 +89,9 @@ class AuthService:
 
         # Enforced here rather than in the route so every entry point — the site form,
         # the API and registration from inside the game — obeys the same rule.
-        if not is_allowed_email(email_normalized):
+        # Synthetic @noemail.void-rp.ru addresses are used for fast in-game /reg without email.
+        is_synthetic_email = email_normalized.endswith("@noemail.void-rp.ru")
+        if not is_synthetic_email and not is_allowed_email(email_normalized):
             raise ValueError(EMAIL_DOMAIN_ERROR)
 
         if self.user_repository.get_by_site_login_normalized(login_normalized):
@@ -161,7 +164,8 @@ class AuthService:
             )
             self.session.add(referral_link)
 
-        self._issue_email_token(user=user, purpose=EmailTokenPurpose.VERIFY_EMAIL)
+        if send_verification_email and not is_synthetic_email:
+            self._issue_email_token(user=user, purpose=EmailTokenPurpose.VERIFY_EMAIL)
         self.session.commit()
         self.session.refresh(user)
         self.session.refresh(player_account)
@@ -250,7 +254,8 @@ class AuthService:
             return
 
         self._consume_outstanding_email_tokens(user.id, EmailTokenPurpose.VERIFY_EMAIL)
-        self._issue_email_token(user=user, purpose=EmailTokenPurpose.VERIFY_EMAIL)
+        if send_verification_email and not is_synthetic_email:
+            self._issue_email_token(user=user, purpose=EmailTokenPurpose.VERIFY_EMAIL)
         self.session.commit()
 
     def request_password_reset(self, *, email: str) -> None:

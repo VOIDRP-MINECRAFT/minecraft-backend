@@ -207,19 +207,28 @@ def game_register(
         )
 
     service = _auth_service(session)
-    # The site login is not asked for in game: the nickname doubles as it, and a
-    # collision (someone took that login on the site without owning the nickname)
-    # falls back to a suffixed login. The player signs in with their nickname in
-    # game and with their email on the site, so they never have to know it.
-    login_candidates = [payload.minecraft_nickname] + [f"{payload.minecraft_nickname}{n}" for n in range(2, 12)]
+    # The site login is not asked for in game: the nickname doubles as it (with any
+    # Bedrock leading dot stripped so site_login stays valid), and a collision falls
+    # back to a suffixed login.
+    import re as _re, secrets as _secrets
+    base_login = _re.sub(r"[^A-Za-z0-9_]", "", payload.minecraft_nickname.lstrip(".")) or "player"
+    if len(base_login) < 3:
+        base_login = (base_login + "player")[:8]
+    raw_email = (str(payload.email).strip() if payload.email else "")
+    has_real_email = bool(raw_email)
+    if not raw_email:
+        raw_email = f"{base_login.lower()[:20]}.{_secrets.token_hex(4)}@noemail.void-rp.ru"
+
+    login_candidates = [base_login] + [f"{base_login[:14]}{n}" for n in range(2, 12)]
     last_error: ConflictError | None = None
     for candidate in login_candidates:
         try:
             user, account = service.register_user(
                 site_login=candidate,
                 minecraft_nickname=payload.minecraft_nickname,
-                email=payload.email,
+                email=raw_email,
                 password=payload.password,
+                send_verification_email=has_real_email,
             )
             break
         except ConflictError as exc:

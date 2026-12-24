@@ -40,9 +40,9 @@ class GameRegisterRequest(BaseModel):
     """
 
     minecraft_nickname: str = Field(min_length=3, max_length=16)
-    email: EmailStr
-    password: str = Field(min_length=8, max_length=128)
-    password_repeat: str = Field(min_length=8, max_length=128)
+    email: EmailStr | None = None
+    password: str = Field(min_length=6, max_length=128)
+    password_repeat: str = Field(min_length=6, max_length=128)
     accept_offer: bool = False
     accept_personal_data: bool = False
     distribution_profile: bool = False
