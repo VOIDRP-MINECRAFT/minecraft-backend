@@ -41,7 +41,7 @@ from apps.api.app.models.user import User
 
 log = logging.getLogger(__name__)
 MSK = ZoneInfo("Europe/Moscow")
-NICK = re.compile(r"^[A-Za-z0-9_]{1,16}$")
+NICK = re.compile(r"^\.?[A-Za-z0-9_]{1,16}$")
 RETRY_EVERY = timedelta(minutes=2)
 MAX_ATTEMPTS = 20
 NOT_FOUND = ("no player was found", "no entity was found", "player not found", "игрок не найден", "игроки не найдены",
@@ -51,7 +51,8 @@ COMMAND_ERRORS = ("unknown command", "unknown or incomplete command", "incorrect
 # Commands a reward may run: the first word, and the player has to be in it. Anyone holding
 # retention.manage should not get a back door to the whole console.
 ALLOWED_COMMANDS = {"give", "minecraft:give", "eco", "money", "tellraw", "minecraft:tellraw", "title", "minecraft:title",
-                    "effect", "minecraft:effect", "xp", "experience", "minecraft:xp", "minecraft:experience"}
+                    "effect", "minecraft:effect", "xp", "experience", "minecraft:xp", "minecraft:experience",
+                    "crates", "crazycrates", "cc"}
 
 DEFAULTS: dict[str, Any] = {
     "enabled": False,
